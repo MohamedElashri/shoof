@@ -171,7 +171,7 @@ jobs:
             --mount "type=bind,source=$GITHUB_WORKSPACE,target=/work" --workdir /work \
             --env "BUILD_UID=$(id -u)" --env "BUILD_GID=$(id -g)" \
             --env PACKAGE_VERSION --env SOURCE_DATE_EPOCH \
-            docker.io/library/fedora@sha256:b189269dfee735c54ebcd3b4e43ff2dc0d4a4b07855468970217c9df57968eb0 +            bash -euo pipefail <<'FEDORA'
+            docker.io/library/fedora@sha256:b189269dfee735c54ebcd3b4e43ff2dc0d4a4b07855468970217c9df57968eb0 bash -euo pipefail <<'FEDORA'
           dnf -y install --setopt=install_weak_deps=False \
             gcc-c++ cmake ninja-build rpm-build qt6-qtbase-devel grpc-devel protobuf-devel \
             sqlite-devel desktop-file-utils util-linux
