@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=shoof
+Comment=OpenSnitch application firewall frontend
+Exec=shoof
+TryExec=shoof
+Icon=security-high
+Terminal=false
+Categories=Network;

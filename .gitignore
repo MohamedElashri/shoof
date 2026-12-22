@@ -1,0 +1,10 @@
+/build*/
+/dist/
+/packages/
+/release/
+/_CPack_Packages/
+/opensnitch-native-ui-plan.md
+/.agents/
+/.aws/
+/.codex/
+__pycache__/

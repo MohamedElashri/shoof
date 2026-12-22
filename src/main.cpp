@@ -1,0 +1,453 @@
+#include "activity_history.h"
+#include "dashboard.h"
+#include "local_socket.h"
+#include "ui_service.h"
+
+#include <QApplication>
+#include <QCheckBox>
+#include <QDialog>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QMessageBox>
+#include <QPointer>
+#include <QPushButton>
+#include <QSocketNotifier>
+#include <QStandardPaths>
+#include <QTimer>
+#include <QVBoxLayout>
+#include <grpcpp/resource_quota.h>
+#include <grpcpp/server_builder.h>
+#include <grpcpp/server_posix.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <charconv>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string_view>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <sys/signalfd.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace {
+
+struct LaunchOptions {
+    std::optional<int> installerStatusFd;
+    std::optional<uid_t> autostartUid;
+};
+
+template <typename Number>
+Number parseNumber(std::string_view text, const char* error)
+{
+    Number value;
+    const auto end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, value);
+    if (result.ec != std::errc {} || result.ptr != end) {
+        throw std::runtime_error(error);
+    }
+    return value;
+}
+
+LaunchOptions parseLaunchOptions(int& argc, char* argv[])
+{
+    LaunchOptions options;
+    int kept = 1;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view argument(argv[i]);
+        if (argument == "--") {
+            if (kept != i) {
+                std::copy(argv + i, argv + argc, argv + kept);
+            }
+            kept += argc - i;
+            break;
+        }
+        if (argument == "--installer-status-fd") {
+            constexpr auto error = "Expected one installer status descriptor of 3 or higher";
+            if (options.installerStatusFd || ++i == argc) {
+                throw std::runtime_error(error);
+            }
+            const auto fd = parseNumber<int>(argv[i], error);
+            if (fd < 3) {
+                throw std::runtime_error(error);
+            }
+            options.installerStatusFd = fd;
+        } else if (argument == "--autostart-for-uid") {
+            constexpr auto error = "Expected one numeric autostart user ID";
+            if (options.autostartUid || ++i == argc) {
+                throw std::runtime_error(error);
+            }
+            options.autostartUid = parseNumber<uid_t>(argv[i], error);
+        } else {
+            argv[kept++] = argv[i];
+        }
+    }
+    argv[kept] = nullptr;
+    argc = kept;
+    return options;
+}
+
+FileDescriptor openInstallerStatus(std::optional<int> requested)
+{
+    if (!requested) {
+        return FileDescriptor();
+    }
+    FileDescriptor status(*requested);
+    const auto flags = fcntl(status.get(), F_GETFL);
+    const auto access = flags & O_ACCMODE;
+    struct stat info {};
+    if (flags == -1 || (access != O_WRONLY && access != O_RDWR) ||
+        fstat(status.get(), &info) == -1 || !S_ISFIFO(info.st_mode)) {
+        throw std::runtime_error("Installer status requires an open writable pipe");
+    }
+    if (fcntl(status.get(), F_SETFD, FD_CLOEXEC) == -1 ||
+        fcntl(status.get(), F_SETFL, flags | O_NONBLOCK) == -1) {
+        throw std::runtime_error("Could not configure the installer status pipe");
+    }
+    return status;
+}
+
+void reportInstallerStatus(FileDescriptor& status, char byte)
+{
+    if (!status) {
+        return;
+    }
+    sigset_t pipeSignal;
+    sigset_t oldMask;
+    sigemptyset(&pipeSignal);
+    sigaddset(&pipeSignal, SIGPIPE);
+    if (pthread_sigmask(SIG_BLOCK, &pipeSignal, &oldMask) != 0) {
+        status = FileDescriptor();
+        return;
+    }
+    sigset_t pending;
+    if (sigpending(&pending) == -1) {
+        pthread_sigmask(SIG_SETMASK, &oldMask, nullptr);
+        status = FileDescriptor();
+        return;
+    }
+    const bool consumePipeSignal = !sigismember(&pending, SIGPIPE);
+    ssize_t written;
+    do {
+        written = write(status.get(), &byte, 1);
+    } while (written == -1 && errno == EINTR);
+    if (written == -1 && errno == EPIPE && consumePipeSignal) {
+        // Consume only the SIGPIPE raised by this write.
+        const timespec noWait {};
+        while (sigtimedwait(&pipeSignal, nullptr, &noWait) == -1 && errno == EINTR) {
+        }
+    }
+    pthread_sigmask(SIG_SETMASK, &oldMask, nullptr);
+    if (written != 1 || byte == 'C') {
+        status = FileDescriptor();
+    }
+}
+
+class DaemonSession {
+public:
+    DaemonSession(FileDescriptor peer, UiService::RuleRequests& ruleRequests)
+        : service(ruleRequests), monitor_(fcntl(peer.get(), F_DUPFD_CLOEXEC, 0))
+    {
+        if (!monitor_) {
+            throw std::runtime_error("Could not monitor the daemon connection");
+        }
+        grpc::ResourceQuota quota("opensnitch");
+        quota.Resize(32 * 1024 * 1024).SetMaxThreads(8);
+        grpc::ServerBuilder builder;
+        builder.SetResourceQuota(quota);
+        builder.SetMaxReceiveMessageSize(4 * 1024 * 1024);
+        builder.SetSyncServerOption(grpc::ServerBuilder::SyncServerOption::MIN_POLLERS, 2);
+        builder.SetSyncServerOption(grpc::ServerBuilder::SyncServerOption::MAX_POLLERS, 4);
+        builder.RegisterService(&service);
+        server_ = builder.BuildAndStart();
+        if (!server_) {
+            throw std::runtime_error("Could not start the RPC server");
+        }
+        grpc::AddInsecureChannelFromFd(server_.get(), peer.release());
+    }
+
+    ~DaemonSession()
+    {
+        service.stop();
+        shutdown(monitor_.get(), SHUT_RDWR);
+        server_->Shutdown(std::chrono::system_clock::now());
+        server_->Wait();
+    }
+
+    bool disconnected() const
+    {
+        pollfd socket {monitor_.get(), POLLRDHUP, 0};
+        return poll(&socket, 1, 0) > 0;
+    }
+
+    UiService service;
+
+private:
+    FileDescriptor monitor_;
+    std::unique_ptr<grpc::Server> server_;
+};
+
+template <class Row, class Update>
+void showRows(std::shared_ptr<const std::vector<Row>>& shown,
+              std::shared_ptr<const std::vector<Row>> current, Update update)
+{
+    if (shown != current) {
+        const std::vector<Row> empty;
+        update(current ? *current : empty);
+        shown = std::move(current);
+    }
+}
+
+int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& installerStatus)
+{
+    app.setQuitOnLastWindowClosed(false);
+    QDialog prompt;
+    prompt.setWindowTitle("shoof connection request");
+    prompt.setAttribute(Qt::WA_ShowWithoutActivating);
+    auto* layout = new QVBoxLayout(&prompt);
+    auto* details = new QLabel(&prompt);
+    details->setTextFormat(Qt::PlainText);
+    details->setWordWrap(true);
+    details->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+    auto* deadline = new QLabel(&prompt);
+    auto* permanent = new QCheckBox("Create a permanent rule", &prompt);
+    auto* buttons = new QHBoxLayout;
+    auto* deny = new QPushButton("Deny once", &prompt);
+    auto* allow = new QPushButton("Allow once", &prompt);
+    deny->setAutoDefault(false);
+    allow->setAutoDefault(false);
+    buttons->addWidget(deny);
+    buttons->addWidget(allow);
+    layout->addWidget(details);
+    layout->addWidget(deadline);
+    layout->addWidget(permanent);
+    layout->addLayout(buttons);
+    prompt.resize(520, 200);
+
+    ActivityHistory history(QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation));
+    UiService::RuleRequests ruleRequests;
+    std::unique_ptr<DaemonSession> session;
+    Dashboard dashboard([&] {
+        prompt.showNormal();
+        prompt.raise();
+        prompt.activateWindow();
+    }, [&] { app.exit(EXIT_SUCCESS); }, [&] {
+        if (session) {
+            session->service.clearActivity();
+        }
+        history.clear();
+    }, [&](bool enabled) {
+        history.setEnabled(enabled);
+    }, [&](std::uint64_t id, std::string note) {
+        return history.setNote(id, std::move(note));
+    });
+
+    std::optional<Prompt> displayed;
+    QPointer<QMessageBox> confirmation;
+    std::shared_ptr<const std::vector<ActivityRow>> shownActivity;
+    std::shared_ptr<const std::vector<AlertRow>> shownAlerts;
+    std::shared_ptr<const std::vector<RuleRow>> shownRules;
+    std::shared_ptr<const DaemonSettings> shownSettings;
+    QSocketNotifier accepts(listener.fd(), QSocketNotifier::Read);
+    QTimer updates;
+    updates.setInterval(50);
+
+    const auto submit = [&](uint64_t id, Decision decision, Duration duration) {
+        if (session && displayed && displayed->id == id && !session->disconnected()) {
+            session->service.decide(id, decision, duration);
+            allow->setEnabled(false);
+            deny->setEnabled(false);
+            prompt.hide();
+        }
+    };
+    const auto decide = [&](Decision decision) {
+        if (!displayed || confirmation) {
+            return;
+        }
+        const auto id = displayed->id;
+        if (!permanent->isChecked()) {
+            submit(id, decision, Duration::Once);
+            return;
+        }
+        auto* box = new QMessageBox(QMessageBox::Question,
+                                    decision == Decision::Allow ? "Create permanent allow rule"
+                                                                : "Create permanent deny rule",
+                                    "Save this rule for future connections matching every field?\n\n" +
+                                        details->text(),
+                                    QMessageBox::Save | QMessageBox::Cancel, &prompt);
+        box->setTextFormat(Qt::PlainText);
+        box->setDefaultButton(QMessageBox::Cancel);
+        box->setAttribute(Qt::WA_DeleteOnClose);
+        confirmation = box;
+        QObject::connect(box, &QMessageBox::finished, &prompt, [&, id, decision](int result) {
+            if (result == QMessageBox::Save) {
+                submit(id, decision, Duration::Permanent);
+            }
+        });
+        box->open();
+    };
+    QObject::connect(permanent, &QCheckBox::toggled, &prompt, [=](bool enabled) {
+        allow->setText(enabled ? "Allow permanently..." : "Allow once");
+        deny->setText(enabled ? "Deny permanently..." : "Deny once");
+    });
+    QObject::connect(allow, &QPushButton::clicked, &prompt, [&] { decide(Decision::Allow); });
+    QObject::connect(deny, &QPushButton::clicked, &prompt, [&] { decide(Decision::Deny); });
+    QObject::connect(&accepts, &QSocketNotifier::activated, &dashboard, [&] {
+        auto peer = listener.acceptDaemon();
+        if (peer && (!session || session->disconnected())) {
+            session.reset();
+            try {
+                session = std::make_unique<DaemonSession>(std::move(peer), ruleRequests);
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "shoof: %s\n", error.what());
+                app.exit(EXIT_FAILURE);
+            }
+        }
+    });
+    QObject::connect(&updates, &QTimer::timeout, &dashboard, [&] {
+        if (session && session->disconnected()) {
+            session.reset();
+        }
+
+        const auto state = session ? session->service.state() : UiService::State {};
+        if (installerStatus && state.handshakeComplete) {
+            reportInstallerStatus(installerStatus, 'C');
+        }
+        history.update(state.activity);
+        const auto saved = history.rows();
+        dashboard.setHistoryOptions(static_cast<bool>(saved), history.canChange(), history.failed());
+        const auto notice = history.takeMessage();
+        if (!notice.isEmpty()) {
+            dashboard.showNotice(notice);
+        }
+        QString status;
+        if (state.ready) {
+            status = state.firewallRunning ? "OpenSnitch 1.8.0 connected | Firewall active at connection"
+                                           : "OpenSnitch 1.8.0 connected | Firewall inactive at connection";
+            if (state.rulesTruncated) {
+                status += " | Rule list limited to 1000";
+            }
+        } else if (state.incompatible) {
+            status = "This build requires OpenSnitch 1.8.0";
+        } else {
+            status = state.subscribed ? "Waiting for OpenSnitch daemon status"
+                                      : "Waiting for OpenSnitch 1.8.0";
+        }
+        if (history.failed()) {
+            status += " | Saved activity error";
+        }
+        dashboard.setStatus(status);
+
+        const auto next = state.ready ? state.prompt : std::nullopt;
+        if (next.has_value() != displayed.has_value() || (next && next->id != displayed->id)) {
+            if (confirmation) {
+                confirmation->reject();
+            }
+            allow->setEnabled(false);
+            deny->setEnabled(false);
+            displayed = next;
+            if (displayed) {
+                details->setText(QString("Destination: %1\nPort: %2\nProtocol: %3\nUser ID: %4\nExecutable: ")
+                                     .arg(QString::fromStdString(displayed->address),
+                                          QString::number(displayed->port),
+                                          QString::fromStdString(displayed->protocol),
+                                          QString::number(displayed->uid))
+                                 + QString::fromStdString(displayed->path));
+                permanent->setChecked(false);
+                permanent->setEnabled(displayed->uid != std::numeric_limits<uint32_t>::max());
+                allow->setEnabled(true);
+                deny->setEnabled(true);
+                details->setFocus();
+                prompt.show();
+            } else {
+                prompt.hide();
+                details->clear();
+            }
+            dashboard.setPromptAvailable(displayed.has_value());
+        }
+        if (displayed) {
+            const auto remaining = std::chrono::ceil<std::chrono::seconds>(
+                displayed->deadline - std::chrono::system_clock::now());
+            deadline->setText(QString("Daemon request expires in %1 s")
+                                  .arg(std::max<int64_t>(0, remaining.count())));
+        }
+
+        showRows(shownActivity, history.displayedRows(), [&](const auto& rows) { dashboard.setActivity(rows); });
+        showRows(shownAlerts, state.alerts, [&](const auto& rows) { dashboard.setAlerts(rows); });
+        showRows(shownRules, state.rules, [&](const auto& rows) {
+            dashboard.setRules(rows, state.rules && state.rulesTruncated);
+        });
+        if (shownSettings != state.settings) {
+            dashboard.setDaemonSettings(state.settings.get());
+            shownSettings = state.settings;
+        }
+        dashboard.setDaemonCounters(state.counters, std::chrono::steady_clock::now());
+        dashboard.setSystemFirewall(state.ready, state.systemFirewall);
+    });
+
+    updates.start();
+    dashboard.show();
+    reportInstallerStatus(installerStatus, 'L');
+    const auto result = app.exec();
+    if (confirmation) {
+        confirmation->reject();
+    }
+    session.reset();
+    return result;
+}
+
+FileDescriptor shutdownSignals()
+{
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGINT);
+    sigaddset(&mask, SIGTERM);
+    if (sigprocmask(SIG_BLOCK, &mask, nullptr) == -1) {
+        throw std::runtime_error("Could not block shutdown signals");
+    }
+    FileDescriptor events(signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC));
+    if (!events) {
+        throw std::runtime_error("Could not monitor shutdown signals");
+    }
+    return events;
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    try {
+        const auto options = parseLaunchOptions(argc, argv);
+        const auto uid = geteuid();
+        if (options.autostartUid && *options.autostartUid != uid) {
+            return EXIT_SUCCESS;
+        }
+        if (uid == 0 || getuid() != uid) {
+            std::fputs("shoof requires an unprivileged desktop account\n", stderr);
+            return EXIT_FAILURE;
+        }
+        umask(0077);
+        auto installerStatus = openInstallerStatus(options.installerStatusFd);
+        // Qt and gRPC threads inherit the mask and let the GUI loop handle termination.
+        auto shutdown = shutdownSignals();
+        const auto* runtimeDirectory = std::getenv("XDG_RUNTIME_DIR");
+        LocalSocket listener(runtimeDirectory ? runtimeDirectory : "");
+        QApplication app(argc, argv);
+        app.setDesktopFileName("shoof");
+        QSocketNotifier terminate(shutdown.get(), QSocketNotifier::Read);
+        QObject::connect(&terminate, &QSocketNotifier::activated, &app, [&] { app.exit(EXIT_SUCCESS); });
+        return showWindows(app, listener, installerStatus);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "shoof: %s\n", error.what());
+        return EXIT_FAILURE;
+    }
+}

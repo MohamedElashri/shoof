@@ -1,0 +1,376 @@
+#!/usr/bin/python3 -I
+"""Install the local Noble candidate and hand the stock daemon to shoof."""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import select
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+
+PACKAGE_VERSION = "0.1.0~rc4"
+PACKAGE_NAME = f"shoof_{PACKAGE_VERSION}_amd64.deb"
+PACKAGE_SHA256 = "2f829ee26feb8066c1093db6423c6d1abe460fc9d76aa3090706627a671f24a0"
+STOCK_VERSION = "1.8.0-1"
+STOCK_ADDRESS = "unix:///tmp/osui.sock"
+CONFIG = Path("/etc/opensnitchd/default-config.json")
+LAUNCHER = Path("/usr/bin/shoof")
+STATE_DIR = Path("/var/lib/shoof")
+RECEIPT = STATE_DIR / "installation.json"
+AUTOSTART = Path("/etc/xdg/autostart/shoof-managed.desktop")
+ENV_NAMES = ("XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY",
+             "XDG_DATA_HOME", "DBUS_SESSION_BUS_ADDRESS")
+MAX_FILE_SIZE = 64 * 1024
+MAX_PACKAGE_SIZE = 4 * 1024 * 1024
+
+
+class InstallError(Exception):
+    pass
+
+
+def destination(uid):
+    return f"unix:///run/user/{uid}/shoof/osui.sock"
+
+
+def autostart_entry(uid):
+    return ("[Desktop Entry]\nType=Application\nName=shoof\n"
+            f"Exec=/usr/bin/shoof --autostart-for-uid {uid}\n"
+            "TryExec=/usr/bin/shoof\n").encode()
+
+
+def root_directory(path):
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise InstallError(f"Untrusted system directory: {path}")
+
+
+def read_regular(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as file:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                or info.st_mode & 0o022 or info.st_size > MAX_FILE_SIZE):
+            raise InstallError(f"Unsafe system file: {path}")
+        data = file.read(MAX_FILE_SIZE + 1)
+        if len(data) > MAX_FILE_SIZE:
+            raise InstallError(f"System file is too large: {path}")
+        return data, info
+
+
+def optional_file(path):
+    try:
+        return read_regular(path)[0]
+    except FileNotFoundError:
+        return None
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_file(path, data, previous=None):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
+        temp = Path(file.name)
+        try:
+            if previous is not None:
+                _, info = previous
+                os.fchown(file.fileno(), info.st_uid, info.st_gid)
+                os.fchmod(file.fileno(), stat.S_IMODE(info.st_mode))
+            elif path == AUTOSTART:
+                os.fchmod(file.fileno(), 0o644)
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+            if previous is None:
+                os.link(temp, path)
+            else:
+                current, actual = read_regular(path)
+                if (current != previous[0] or actual.st_ino != info.st_ino
+                        or actual.st_dev != info.st_dev or actual.st_ctime_ns != info.st_ctime_ns):
+                    raise InstallError("OpenSnitch configuration changed during setup.")
+                os.replace(temp, path)
+            sync_directory(path.parent)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def unique_object(items):
+    result = {}
+    seen = set()
+    for key, value in items:
+        folded = key.casefold()
+        if folded in seen:
+            raise InstallError("OpenSnitch configuration contains ambiguous keys.")
+        seen.add(folded)
+        result[key] = value
+    return result
+
+
+def config_address(data):
+    try:
+        document = json.loads(data, object_pairs_hook=unique_object)
+        server = document["Server"]
+        address = server["Address"]
+    except (ValueError, KeyError, TypeError):
+        raise InstallError("OpenSnitch configuration has an unsupported format.") from None
+    if not isinstance(address, str):
+        raise InstallError("OpenSnitch configuration has an unsupported address.")
+    return address
+
+
+def check_local_auth(data):
+    server = json.loads(data)["Server"]
+    auth = server.get("Authentication", {})
+    if not isinstance(auth, dict) or set(auth) - {"Type", "TLSOptions"}:
+        raise InstallError("Automatic setup requires OpenSnitch local simple authentication.")
+    tls = auth.get("TLSOptions", {})
+    defaults = {"CACert": "", "ServerCert": "", "ClientCert": "", "ClientKey": "",
+                "SkipVerify": False, "ClientAuthType": "no-client-cert"}
+    if (auth.get("Type", "simple") not in ("", "simple") or not isinstance(tls, dict)
+            or any(key not in defaults or value != defaults[key] for key, value in tls.items())
+            or server.get("Loggers")):
+        raise InstallError("Automatic setup requires OpenSnitch local simple authentication.")
+
+
+def change_address(previous, expected, target):
+    data = previous[0]
+    token = json.dumps(expected).encode()
+    if config_address(data) != expected or data.count(token) != 1:
+        raise InstallError("OpenSnitch has a custom or ambiguous GUI address.")
+    changed = data.replace(token, json.dumps(target).encode(), 1)
+    if config_address(changed) != target:
+        raise InstallError("Could not verify the new OpenSnitch GUI address.")
+    write_file(CONFIG, changed, previous)
+
+
+def query(*command):
+    result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+    if result.returncode:
+        raise InstallError(f"Could not verify {Path(command[0]).name} metadata.")
+    return result.stdout.strip()
+
+
+def install_package(package):
+    fd = os.open(package, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as file:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise InstallError("The shoof package must be a regular file.")
+        data = file.read(MAX_PACKAGE_SIZE + 1)
+    if len(data) > MAX_PACKAGE_SIZE or hashlib.sha256(data).hexdigest() != PACKAGE_SHA256:
+        raise InstallError(f"Choose the verified local {PACKAGE_NAME} package.")
+
+    parent = Path("/var/tmp")
+    info = parent.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0
+            or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX)):
+        raise InstallError("Could not verify the package staging directory.")
+    with tempfile.TemporaryDirectory(prefix="shoof-package-", dir=parent) as directory:
+        stage = Path(directory)
+        staged = stage / PACKAGE_NAME
+        staged.write_bytes(data)
+        staged.chmod(0o644)
+        stage.chmod(0o755)
+        subprocess.run(["/usr/bin/apt-get", "install", "-y", "--no-install-recommends",
+                        "--no-remove", str(staged)], check=True)
+
+
+def stock_daemon():
+    if query("/usr/bin/dpkg-query", "-W", "-f=${db:Status-Status} ${Version}", "opensnitch") != (
+            f"installed {STOCK_VERSION}"):
+        raise InstallError(f"Automatic setup requires stock OpenSnitch {STOCK_VERSION}.")
+    pid = query("/usr/bin/systemctl", "show", "-p", "MainPID", "--value", "opensnitch.service")
+    if not pid.isdecimal() or int(pid) < 2:
+        raise InstallError("Start the stock OpenSnitch service before installing shoof.")
+    proc = Path("/proc") / pid
+    if (proc.stat().st_uid != 0 or os.readlink(proc / "exe") != "/usr/bin/opensnitchd"
+            or (proc / "cmdline").read_bytes() != b"/usr/bin/opensnitchd\0"):
+        raise InstallError("OpenSnitch has custom service arguments or is running under an unexpected account.")
+    fragment = query("/usr/bin/systemctl", "show", "-p", "FragmentPath", "--value", "opensnitch.service")
+    drop_ins = query("/usr/bin/systemctl", "show", "-p", "DropInPaths", "--value", "opensnitch.service")
+    if fragment not in ("/usr/lib/systemd/system/opensnitch.service",
+                        "/lib/systemd/system/opensnitch.service") or drop_ins:
+        raise InstallError("OpenSnitch has a custom system service.")
+    return pid
+
+
+def check_runtime(uid, env):
+    runtime = Path(f"/run/user/{uid}")
+    info = runtime.lstat()
+    if (env.get("XDG_RUNTIME_DIR") != str(runtime) or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700
+            or not (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"))):
+        raise InstallError("Run the installer from a terminal in your desktop session.")
+
+
+def check_stock_socket(uid):
+    try:
+        info = Path("/tmp/osui.sock").lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != uid:
+        raise InstallError("The stock GUI socket belongs to another account or is occupied.")
+
+
+def expect_status(fd, marker, seconds):
+    readable, _, _ = select.select([fd], [], [], seconds)
+    if not readable or os.read(fd, 1) != marker:
+        raise InstallError("shoof did not confirm the expected OpenSnitch connection.")
+
+
+def receipt_data(uid):
+    return f'{{"uid":{uid}}}\n'.encode()
+
+
+def restore(uid):
+    stored = optional_file(RECEIPT)
+    if stored is None:
+        print("No managed shoof installation is active.")
+        return
+    if stored != receipt_data(uid):
+        raise InstallError("This shoof connection was set up by another desktop account.")
+    config = read_regular(CONFIG)
+    current = config_address(config[0])
+    if current == destination(uid):
+        check_stock_socket(uid)
+        change_address(config, current, STOCK_ADDRESS)
+    elif current != STOCK_ADDRESS:
+        raise InstallError("OpenSnitch now uses another GUI address. Setup left it in place.")
+    entry = optional_file(AUTOSTART)
+    if entry is not None and entry != autostart_entry(uid):
+        raise InstallError("The stock address is restored. The modified autostart entry needs review.")
+    if entry is not None:
+        AUTOSTART.unlink()
+        sync_directory(AUTOSTART.parent)
+    RECEIPT.unlink()
+    sync_directory(RECEIPT.parent)
+    print("Restored the original OpenSnitch GUI address.")
+
+
+def install(account, package, env):
+    uid = account.pw_uid
+    config = read_regular(CONFIG)
+    current = config_address(config[0])
+    stored = optional_file(RECEIPT)
+    entry = optional_file(AUTOSTART)
+    if stored == receipt_data(uid) and current == destination(uid) and entry == autostart_entry(uid):
+        installed = query("/usr/bin/dpkg-query", "-W", "-f=${db:Status-Status} ${Version}", "shoof")
+        if installed != f"installed {PACKAGE_VERSION}":
+            raise InstallError("Restore the former OpenSnitch frontend before installing another candidate.")
+        print("OpenSnitch is already set up for shoof.")
+        return
+    if stored is not None or entry is not None:
+        raise InstallError("An existing shoof setup must be restored before it can be installed again.")
+    if current != STOCK_ADDRESS:
+        raise InstallError("Automatic setup requires the stock OpenSnitch GUI address.")
+    check_local_auth(config[0])
+    daemon_pid = stock_daemon()
+    check_runtime(uid, env)
+    check_stock_socket(uid)
+    install_package(package)
+    if stock_daemon() != daemon_pid:
+        raise InstallError("The OpenSnitch service changed during package installation.")
+    env.update(HOME=account.pw_dir, USER=account.pw_name, LOGNAME=account.pw_name,
+               PATH="/usr/bin:/bin")
+    read_fd, write_fd = os.pipe()
+    process = None
+    try:
+        try:
+            process = subprocess.Popen([str(LAUNCHER), "--installer-status-fd", str(write_fd)],
+                                       user=uid, group=account.pw_gid,
+                                       extra_groups=os.getgrouplist(account.pw_name, account.pw_gid),
+                                       cwd=account.pw_dir, env=env, pass_fds=(write_fd,),
+                                       start_new_session=True, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        finally:
+            os.close(write_fd)
+        expect_status(read_fd, b"L", 12)
+        write_file(RECEIPT, receipt_data(uid))
+        change_address(config, STOCK_ADDRESS, destination(uid))
+        expect_status(read_fd, b"C", 25)
+        if stock_daemon() != daemon_pid:
+            raise InstallError("The OpenSnitch service changed during the GUI switch.")
+        write_file(AUTOSTART, autostart_entry(uid))
+    except (Exception, KeyboardInterrupt):
+        try:
+            if optional_file(RECEIPT) == receipt_data(uid):
+                restore(uid)
+        except (InstallError, OSError):
+            raise InstallError("Automatic rollback could not finish. Use --restore to retry.") from None
+        if process is not None and process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+        raise
+    finally:
+        os.close(read_fd)
+    print("Installed shoof and connected to stock OpenSnitch.")
+
+
+def interrupted(_signum, _frame):
+    raise KeyboardInterrupt
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("package", nargs="?", type=Path)
+    parser.add_argument("--restore", action="store_true", help="restore the previous OpenSnitch frontend")
+    parser.add_argument("--desktop-env", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.restore and args.package:
+        parser.error("--restore takes no package argument")
+    script = Path(__file__).resolve()
+    if os.geteuid() != 0:
+        if args.desktop_env is not None:
+            parser.error("--desktop-env is only used internally")
+        env = json.dumps({key: os.environ[key] for key in ENV_NAMES if key in os.environ})
+        action = ["--restore"] if args.restore else [str((args.package or script.with_name(PACKAGE_NAME)).resolve())]
+        os.execv("/usr/bin/sudo", ["sudo", "--", "/usr/bin/python3", "-I", str(script),
+                                  "--desktop-env", env, *action])
+    uid = os.environ.get("SUDO_UID", "")
+    if args.desktop_env is None or not uid.isdecimal() or int(uid) == 0:
+        raise InstallError("Run install-shoof directly from the desktop account.")
+    account = pwd.getpwuid(int(uid))
+    env = json.loads(args.desktop_env)
+    if not isinstance(env, dict) or any(key not in ENV_NAMES or not isinstance(value, str) or "\0" in value
+                                        for key, value in env.items()):
+        raise InstallError("Invalid desktop session environment.")
+
+    signal.signal(signal.SIGTERM, interrupted)
+    for path in (CONFIG.parent, STATE_DIR.parent, AUTOSTART.parent):
+        root_directory(path)
+    STATE_DIR.mkdir(mode=0o700, exist_ok=True)
+    root_directory(STATE_DIR)
+    lock = os.open(STATE_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.restore:
+            restore(account.pw_uid)
+        else:
+            install(account, args.package or script.with_name(PACKAGE_NAME), env)
+    finally:
+        os.close(lock)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except InstallError as error:
+        print(f"install-shoof: {error}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print("install-shoof: setup interrupted.", file=sys.stderr)
+        sys.exit(1)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        print("install-shoof: a system operation failed. Use --restore to retry any pending rollback.",
+              file=sys.stderr)
+        sys.exit(1)

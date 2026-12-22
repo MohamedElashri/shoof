@@ -1,0 +1,22 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: shoof
+Source: https://github.com/MohamedElashri/shoof
+
+Files: *
+Copyright: shoof contributors
+License: GPL-3+
+
+Files: third_party/opensnitch/ui.proto
+Copyright: OpenSnitch contributors
+License: GPL-3
+Comment:
+ Unchanged schema from https://github.com/evilsocket/opensnitch/tree/v1.8.0
+
+License: GPL-3+
+ You may redistribute this software under the GNU General Public License,
+ version 3 or (at your option) any later version.
+ .
+ The full license text is in /usr/share/common-licenses/GPL-3.
+
+License: GPL-3
+ The full license text is in /usr/share/common-licenses/GPL-3.
