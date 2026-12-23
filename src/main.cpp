@@ -4,8 +4,9 @@
 #include "ui_service.h"
 
 #include <QApplication>
-#include <QCheckBox>
+#include <QComboBox>
 #include <QDialog>
+#include <QFormLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMessageBox>
@@ -154,8 +155,9 @@ void reportInstallerStatus(FileDescriptor& status, char byte)
 
 class DaemonSession {
 public:
-    DaemonSession(FileDescriptor peer, UiService::RuleRequests& ruleRequests)
-        : service(ruleRequests), monitor_(fcntl(peer.get(), F_DUPFD_CLOEXEC, 0))
+    DaemonSession(DaemonPeer peer, UiService::RuleRequests& ruleRequests)
+        : service(ruleRequests, peer.versionVerified, true), peerPid_(peer.pid),
+          monitor_(fcntl(peer.socket.get(), F_DUPFD_CLOEXEC, 0))
     {
         if (!monitor_) {
             throw std::runtime_error("Could not monitor the daemon connection");
@@ -172,7 +174,7 @@ public:
         if (!server_) {
             throw std::runtime_error("Could not start the RPC server");
         }
-        grpc::AddInsecureChannelFromFd(server_.get(), peer.release());
+        grpc::AddInsecureChannelFromFd(server_.get(), peer.socket.release());
     }
 
     ~DaemonSession()
@@ -189,9 +191,17 @@ public:
         return poll(&socket, 1, 0) > 0;
     }
 
+    void checkStartupVersion()
+    {
+        if (daemonVersionIsVerified(peerPid_)) {
+            service.acceptVerifiedVersion();
+        }
+    }
+
     UiService service;
 
 private:
+    pid_t peerPid_;
     FileDescriptor monitor_;
     std::unique_ptr<grpc::Server> server_;
 };
@@ -207,6 +217,27 @@ void showRows(std::shared_ptr<const std::vector<Row>>& shown,
     }
 }
 
+QString describeRuleMatch(const Prompt& connection, RuleScope scope)
+{
+    QString destination;
+    switch (scope) {
+    case RuleScope::ExactConnection:
+        destination = QString("Destination: %1\nPort: %2")
+            .arg(QString::fromStdString(connection.address), QString::number(connection.port));
+        break;
+    case RuleScope::ReportedHost:
+        destination = QString("Reported host: %1 (case-insensitive)\nPort: %2")
+            .arg(QString::fromStdString(connection.host), QString::number(connection.port));
+        break;
+    case RuleScope::AnyDestination:
+        destination = "Destination: Any address and port";
+        break;
+    }
+    return destination + QString("\nProtocol: %1\nUser ID: %2\nExecutable: %3")
+        .arg(QString::fromStdString(connection.protocol), QString::number(connection.uid),
+             QString::fromStdString(connection.path));
+}
+
 int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& installerStatus)
 {
     app.setQuitOnLastWindowClosed(false);
@@ -219,7 +250,16 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
     details->setWordWrap(true);
     details->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
     auto* deadline = new QLabel(&prompt);
-    auto* permanent = new QCheckBox("Create a permanent rule", &prompt);
+    auto* duration = new QComboBox(&prompt);
+    duration->addItem("Once", static_cast<int>(Duration::Once));
+    duration->addItem("5 minutes", static_cast<int>(Duration::FiveMinutes));
+    duration->addItem("1 hour", static_cast<int>(Duration::OneHour));
+    duration->addItem("Until OpenSnitch restarts", static_cast<int>(Duration::UntilRestart));
+    duration->addItem("Permanent", static_cast<int>(Duration::Permanent));
+    auto* scope = new QComboBox(&prompt);
+    auto* ruleOptions = new QFormLayout;
+    ruleOptions->addRow("Rule &duration", duration);
+    ruleOptions->addRow("Rule &scope", scope);
     auto* buttons = new QHBoxLayout;
     auto* deny = new QPushButton("Deny once", &prompt);
     auto* allow = new QPushButton("Allow once", &prompt);
@@ -229,7 +269,7 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
     buttons->addWidget(allow);
     layout->addWidget(details);
     layout->addWidget(deadline);
-    layout->addWidget(permanent);
+    layout->addLayout(ruleOptions);
     layout->addLayout(buttons);
     prompt.resize(520, 200);
 
@@ -261,9 +301,19 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
     QTimer updates;
     updates.setInterval(50);
 
-    const auto submit = [&](uint64_t id, Decision decision, Duration duration) {
+    const auto selectedDuration = [duration] {
+        return static_cast<Duration>(duration->currentData().toInt());
+    };
+    const auto selectedScope = [scope] {
+        return static_cast<RuleScope>(scope->currentData().toInt());
+    };
+    const auto needsConfirmation = [](Duration selected, RuleScope matchScope) {
+        return selected == Duration::Permanent ||
+               (selected != Duration::Once && matchScope != RuleScope::ExactConnection);
+    };
+    const auto submit = [&](uint64_t id, Decision decision, Duration selected, RuleScope matchScope) {
         if (session && displayed && displayed->id == id && !session->disconnected()) {
-            session->service.decide(id, decision, duration);
+            session->service.decide(id, decision, selected, matchScope);
             allow->setEnabled(false);
             deny->setEnabled(false);
             prompt.hide();
@@ -274,36 +324,61 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
             return;
         }
         const auto id = displayed->id;
-        if (!permanent->isChecked()) {
-            submit(id, decision, Duration::Once);
+        const auto selected = selectedDuration();
+        const auto matchScope = selected == Duration::Once ? RuleScope::ExactConnection : selectedScope();
+        if (!needsConfirmation(selected, matchScope)) {
+            submit(id, decision, selected, matchScope);
             return;
         }
+        const auto action = decision == Decision::Allow ? "allow" : "deny";
+        const auto lifetime = selected == Duration::Permanent ? "permanent" : "broader";
         auto* box = new QMessageBox(QMessageBox::Question,
-                                    decision == Decision::Allow ? "Create permanent allow rule"
-                                                                : "Create permanent deny rule",
-                                    "Save this rule for future connections matching every field?\n\n" +
-                                        details->text(),
+                                    QString("Create %1 %2 rule").arg(lifetime, action), {},
                                     QMessageBox::Save | QMessageBox::Cancel, &prompt);
         box->setTextFormat(Qt::PlainText);
+        box->setText(QString("Rule duration: %1\n\n%2")
+                         .arg(duration->currentText(), describeRuleMatch(*displayed, matchScope)));
         box->setDefaultButton(QMessageBox::Cancel);
         box->setAttribute(Qt::WA_DeleteOnClose);
         confirmation = box;
-        QObject::connect(box, &QMessageBox::finished, &prompt, [&, id, decision](int result) {
+        QObject::connect(box, &QMessageBox::finished, &prompt, [&, id, decision, selected, matchScope](int result) {
             if (result == QMessageBox::Save) {
-                submit(id, decision, Duration::Permanent);
+                submit(id, decision, selected, matchScope);
             }
         });
         box->open();
     };
-    QObject::connect(permanent, &QCheckBox::toggled, &prompt, [=](bool enabled) {
-        allow->setText(enabled ? "Allow permanently..." : "Allow once");
-        deny->setText(enabled ? "Deny permanently..." : "Deny once");
-    });
+    const auto updateButtons = [=] {
+        const auto selected = selectedDuration();
+        if (selected == Duration::Once) {
+            allow->setText("Allow once");
+            deny->setText("Deny once");
+        } else if (selected == Duration::Permanent) {
+            allow->setText("Allow permanently...");
+            deny->setText("Deny permanently...");
+        } else if (needsConfirmation(selected, selectedScope())) {
+            allow->setText("Allow...");
+            deny->setText("Deny...");
+        } else {
+            allow->setText("Allow");
+            deny->setText("Deny");
+        }
+    };
+    QObject::connect(scope, &QComboBox::currentIndexChanged, &prompt, updateButtons);
+    const auto updateScope = [=] {
+        const bool canSetScope = duration->isEnabled() && selectedDuration() != Duration::Once;
+        if (!canSetScope) {
+            scope->setCurrentIndex(0);
+        }
+        scope->setEnabled(canSetScope);
+        updateButtons();
+    };
+    QObject::connect(duration, &QComboBox::currentIndexChanged, &prompt, updateScope);
     QObject::connect(allow, &QPushButton::clicked, &prompt, [&] { decide(Decision::Allow); });
     QObject::connect(deny, &QPushButton::clicked, &prompt, [&] { decide(Decision::Deny); });
     QObject::connect(&accepts, &QSocketNotifier::activated, &dashboard, [&] {
         auto peer = listener.acceptDaemon();
-        if (peer && (!session || session->disconnected())) {
+        if (peer.socket && (!session || session->disconnected())) {
             session.reset();
             try {
                 session = std::make_unique<DaemonSession>(std::move(peer), ruleRequests);
@@ -318,8 +393,12 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
             session.reset();
         }
 
-        const auto state = session ? session->service.state() : UiService::State {};
-        if (installerStatus && state.handshakeComplete) {
+        auto state = session ? session->service.state() : UiService::State {};
+        if (state.waitingForVersion) {
+            session->checkStartupVersion();
+            state = session->service.state();
+        }
+        if (installerStatus && state.ready) {
             reportInstallerStatus(installerStatus, 'C');
         }
         history.update(state.activity);
@@ -338,6 +417,8 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
             }
         } else if (state.incompatible) {
             status = "This build requires OpenSnitch 1.8.0";
+        } else if (state.waitingForVersion) {
+            status = "Waiting to verify the OpenSnitch version | OpenSnitch handles connection decisions";
         } else {
             status = state.subscribed ? "Waiting for OpenSnitch daemon status"
                                       : "Waiting for OpenSnitch 1.8.0";
@@ -356,14 +437,19 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
             deny->setEnabled(false);
             displayed = next;
             if (displayed) {
-                details->setText(QString("Destination: %1\nPort: %2\nProtocol: %3\nUser ID: %4\nExecutable: ")
-                                     .arg(QString::fromStdString(displayed->address),
-                                          QString::number(displayed->port),
-                                          QString::fromStdString(displayed->protocol),
-                                          QString::number(displayed->uid))
-                                 + QString::fromStdString(displayed->path));
-                permanent->setChecked(false);
-                permanent->setEnabled(displayed->uid != std::numeric_limits<uint32_t>::max());
+                auto connectionDetails = describeRuleMatch(*displayed, RuleScope::ExactConnection);
+                scope->clear();
+                scope->addItem("This address and port", static_cast<int>(RuleScope::ExactConnection));
+                if (!displayed->host.empty()) {
+                    connectionDetails += "\nReported host: " + QString::fromStdString(displayed->host);
+                    scope->addItem("This host and port", static_cast<int>(RuleScope::ReportedHost));
+                }
+                scope->addItem("Any destination", static_cast<int>(RuleScope::AnyDestination));
+                scope->setCurrentIndex(0);
+                details->setText(connectionDetails);
+                duration->setCurrentIndex(0);
+                duration->setEnabled(displayed->uid != std::numeric_limits<uint32_t>::max());
+                updateScope();
                 allow->setEnabled(true);
                 deny->setEnabled(true);
                 details->setFocus();

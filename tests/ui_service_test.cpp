@@ -43,14 +43,15 @@ void requireSettings(const UiService::State& state, const DaemonSettings& expect
 }
 
 grpc::Status ask(protocol::UI::Stub& stub, protocol::Rule& rule,
-                 std::chrono::milliseconds timeout = 3s)
+                 std::chrono::milliseconds timeout = 3s, uint32_t uid = 1000, std::string host = {})
 {
     protocol::Connection request;
     request.set_process_path("/usr/bin/example");
     request.set_process_id(12);
-    request.set_user_id(1000);
+    request.set_user_id(uid);
     request.set_protocol("tcp");
     request.set_dst_ip("192.0.2.2");
+    request.set_dst_host(std::move(host));
     request.set_dst_port(8080);
     grpc::ClientContext context;
     context.set_deadline(std::chrono::system_clock::now() + timeout);
@@ -67,6 +68,92 @@ Prompt waitForPrompt(UiService& service)
         std::this_thread::sleep_for(10ms);
     } while (std::chrono::steady_clock::now() < until);
     throw std::runtime_error("Expected an eligible prompt");
+}
+
+void exerciseTemporaryRules(UiService& service, protocol::UI::Stub& stub, const protocol::Operator& exactMatch)
+{
+    const auto inventory = service.state().rules;
+    const std::array choices {
+        std::pair{Duration::FiveMinutes, "5m"},
+        std::pair{Duration::OneHour, "1h"},
+        std::pair{Duration::UntilRestart, "until restart"},
+    };
+    for (const auto& [duration, wireDuration] : choices) {
+        protocol::Rule reply;
+        auto result = std::async(std::launch::async, [&] { return ask(stub, reply); });
+        const auto prompt = waitForPrompt(service);
+        const auto action = duration == Duration::OneHour ? Decision::Deny : Decision::Allow;
+        service.decide(prompt.id, action, duration);
+        require(result.get().ok() && reply.duration() == wireDuration &&
+                    reply.action() == (action == Decision::Allow ? "allow" : "deny") &&
+                    reply.enabled() && !reply.precedence(),
+                "A temporary decision did not use the requested action and lifetime");
+        require(reply.operator_().SerializeAsString() == exactMatch.SerializeAsString(),
+                "A temporary rule changed the exact connection match");
+    }
+
+    protocol::Rule unknownUser;
+    auto result = std::async(std::launch::async, [&] {
+        return ask(stub, unknownUser, 3s, std::numeric_limits<uint32_t>::max());
+    });
+    const auto prompt = waitForPrompt(service);
+    for (const auto& choice : choices) {
+        service.decide(prompt.id, Decision::Allow, choice.first);
+        require(service.state().prompt.has_value(), "An unknown UID was allowed a reusable rule");
+    }
+    service.decide(prompt.id, Decision::Allow, Duration::FiveMinutes, RuleScope::AnyDestination);
+    require(service.state().prompt.has_value(), "An unknown UID was allowed a broader rule");
+    service.decide(prompt.id, Decision::Deny, Duration::Once);
+    require(result.get().ok() && unknownUser.duration() == "once" && unknownUser.action() == "deny",
+            "An unknown UID could not use a one-time decision");
+    require(service.state().rules == inventory, "A temporary decision changed the permanent request inventory");
+}
+
+void exerciseRuleScopes(UiService& service, protocol::UI::Stub& stub, const protocol::Operator& exactMatch)
+{
+    const auto inventory = service.state().rules;
+    const std::array choices {
+        std::pair{RuleScope::ReportedHost, "api.Example.test"},
+        std::pair{RuleScope::ReportedHost, "internal"},
+        std::pair{RuleScope::AnyDestination, "api.Example.test"},
+    };
+    for (const auto& [scope, host] : choices) {
+        protocol::Rule reply;
+        auto result = std::async(std::launch::async, [&] { return ask(stub, reply, 3s, 1000, host); });
+        const auto prompt = waitForPrompt(service);
+        require(prompt.host == host, "A valid observed hostname was not offered as a rule scope");
+        service.decide(prompt.id, Decision::Allow, Duration::Once, scope);
+        require(service.state().prompt.has_value(), "A one-time decision accepted a wider scope");
+        service.decide(prompt.id, Decision::Deny, Duration::FiveMinutes, scope);
+        require(result.get().ok() && reply.duration() == "5m" && reply.action() == "deny",
+                "A broader timed decision did not use the requested action and lifetime");
+
+        auto expected = exactMatch;
+        if (scope == RuleScope::ReportedHost) {
+            auto* destination = expected.mutable_list(3);
+            destination->set_operand("dest.host");
+            destination->set_data(host);
+            destination->set_sensitive(false);
+        } else {
+            expected.mutable_list()->DeleteSubrange(3, 2);
+        }
+        require(reply.operator_().SerializeAsString() == expected.SerializeAsString(),
+                "A broader rule used a different scope than the one the user selected");
+    }
+
+    for (const auto* invalid : {"", "192.0.2.2", "2001:db8::1", "*.example.test", "api\n.example.test",
+                                "api..example.test", "api.example.test."}) {
+        protocol::Rule reply;
+        auto result = std::async(std::launch::async, [&] { return ask(stub, reply, 3s, 1000, invalid); });
+        const auto prompt = waitForPrompt(service);
+        require(prompt.host.empty(), "An invalid hostname was offered as a rule scope");
+        service.decide(prompt.id, Decision::Allow, Duration::FiveMinutes, RuleScope::ReportedHost);
+        require(service.state().prompt.has_value(), "An invalid hostname was accepted as a rule scope");
+        service.decide(prompt.id, Decision::Deny, Duration::FiveMinutes);
+        require(result.get().ok() && reply.operator_().SerializeAsString() == exactMatch.SerializeAsString(),
+                "Unavailable host scope changed a subsequent exact rule");
+    }
+    require(service.state().rules == inventory, "A temporary scope decision changed permanent requests");
 }
 
 void exercise(UiService& service, protocol::UI::Stub& stub, std::array<uint64_t, 3>& ruleIds,
@@ -110,7 +197,11 @@ void exercise(UiService& service, protocol::UI::Stub& stub, std::array<uint64_t,
     event->mutable_connection()->set_process_path("/usr/bin/example");
     event->mutable_connection()->add_process_args("synthetic argument");
     event->mutable_connection()->set_dst_host("demo\nlabel");
+    event->mutable_connection()->set_src_ip("2001:db8::1");
+    event->mutable_connection()->set_src_port(46000);
+    event->mutable_connection()->set_process_id(50);
     event->mutable_rule()->set_action("allow");
+    event->mutable_rule()->set_name("duplicate");
     for (int attempt = 0; attempt < 2; ++attempt) {
         grpc::ClientContext heartbeat;
         protocol::PingReply pong;
@@ -123,7 +214,8 @@ void exercise(UiService& service, protocol::UI::Stub& stub, std::array<uint64_t,
     const auto reportedRules = service.state().rules;
     require(reportedRules && reportedRules->size() == 2 && reportedRules->front().name == "duplicate" &&
                 reportedRules->back().name == "duplicate" && reportedRules->front().id != 0 &&
-                reportedRules->back().id != 0 && reportedRules->front().id != reportedRules->back().id,
+                reportedRules->back().id != 0 && reportedRules->front().id != reportedRules->back().id &&
+                reportedRules->front().lookupName == "duplicate" && reportedRules->back().lookupName == "duplicate",
             "Duplicate reported rule names did not receive distinct identities");
     require(std::ranges::count_if(*reportedRules, [](const auto& row) { return row.usesList; }) == 1 &&
                 std::ranges::any_of(*reportedRules, [](const auto& row) {
@@ -161,6 +253,10 @@ void exercise(UiService& service, protocol::UI::Stub& stub, std::array<uint64_t,
     requireSettings(status, {"allow", "nftables", "ebpf", false});
     require(status.activity && status.activity->size() == 1, "Duplicate activity was retained");
     require(status.activity->front().executableKey == "/usr/bin/example", "The executable identity was lost");
+    require(status.activity->front().ruleName == "duplicate", "The event's reported rule identity was lost");
+    require(status.activity->front().sourceAddress == "2001:db8::1" &&
+                status.activity->front().sourcePort == 46000 && status.activity->front().processId == 50,
+            "The event's reported source endpoint or process ID was lost");
     require(status.activity->front().host == "demo\\u000alabel", "Unsafe activity text reached the view");
     require(status.rules && status.rules->size() == 3 &&
                 status.rules->front().state == "Requested; awaiting daemon report",
@@ -169,11 +265,13 @@ void exercise(UiService& service, protocol::UI::Stub& stub, std::array<uint64_t,
     require(containsText(pending.details, "Requested conditions") && !containsText(pending.details, "Reported conditions") &&
                 containsText(pending.details, "process.path simple /usr/bin/example (case-sensitive)"),
             "The locally requested rule was displayed as a reported condition");
-    require(!pending.usesList && pending.id != 0 && pending.id != reportedRules->front().id &&
+    require(!pending.usesList && pending.lookupName.empty() && pending.id != 0 && pending.id != reportedRules->front().id &&
                 pending.id != reportedRules->back().id && (*status.rules)[1].id == reportedRules->front().id &&
                 (*status.rules)[2].id == reportedRules->back().id,
             "Appending a pending rule reused or changed a reported rule identity");
     ruleIds = {pending.id, reportedRules->front().id, reportedRules->back().id};
+    exerciseTemporaryRules(service, stub, match);
+    exerciseRuleScopes(service, stub, match);
 
     protocol::Rule expired;
     const auto expiry = ask(stub, expired, 100ms).error_code();
@@ -534,10 +632,10 @@ void exerciseSettings(UiService& service, protocol::UI::Stub& stub, const std::s
     require(!service.state().settings, "Settings outlived their notification stream");
 }
 
-std::array<uint64_t, 7> counterValues(const DaemonCounters& counters)
+std::array<uint64_t, 9> counterValues(const DaemonCounters& counters)
 {
     return {counters.connections, counters.accepted, counters.dropped, counters.ignored,
-            counters.dnsResponses, counters.ruleHits, counters.ruleMisses};
+            counters.dnsResponses, counters.ruleHits, counters.ruleMisses, counters.ruleCount, counters.uptimeSeconds};
 }
 
 void exerciseCounters(UiService& service, protocol::UI::Stub& stub)
@@ -552,8 +650,8 @@ void exerciseCounters(UiService& service, protocol::UI::Stub& stub)
     auto* stats = ping.mutable_stats();
     stats->set_daemon_version("1.8.0");
     constexpr auto maxCount = std::numeric_limits<uint64_t>::max();
-    constexpr std::array<uint64_t, 7> firstValues {maxCount, maxCount - 1, maxCount - 2, 0,
-                                                   maxCount - 4, maxCount - 5, maxCount - 6};
+    constexpr std::array<uint64_t, 9> firstValues {maxCount, maxCount - 1, maxCount - 2, 0,
+                                                 maxCount - 4, maxCount - 5, maxCount - 6, 73, 12345};
     stats->set_connections(firstValues[0]);
     stats->set_accepted(firstValues[1]);
     stats->set_dropped(firstValues[2]);
@@ -561,6 +659,8 @@ void exerciseCounters(UiService& service, protocol::UI::Stub& stub)
     stats->set_dns_responses(firstValues[4]);
     stats->set_rule_hits(firstValues[5]);
     stats->set_rule_misses(firstValues[6]);
+    stats->set_rules(firstValues[7]);
+    stats->set_uptime(firstValues[8]);
     const auto sendPing = [&] {
         grpc::ClientContext context;
         protocol::PingReply reply;
@@ -593,10 +693,18 @@ void exerciseCounters(UiService& service, protocol::UI::Stub& stub)
     require(duplicate && counterValues(*duplicate) == firstValues && duplicate->receivedAt == verified.counters->receivedAt,
             "A repeated Ping ID changed counter data or receipt time");
 
-    stats->add_events()->mutable_connection()->set_process_path("/usr/bin/example");
+    auto* unsafeEvent = stats->add_events();
+    unsafeEvent->mutable_connection()->set_process_path("/usr/bin/example");
+    unsafeEvent->mutable_rule()->set_name("example\nrule");
+    unsafeEvent->mutable_connection()->set_src_ip("bad address");
+    unsafeEvent->mutable_connection()->set_src_port(70000);
+    unsafeEvent->mutable_connection()->set_process_id(std::numeric_limits<uint32_t>::max());
     sendPing();
     const auto laterActivity = service.state();
     require(laterActivity.activity && laterActivity.activity->size() == 1 && laterActivity.counters &&
+                laterActivity.activity->front().ruleName.empty() &&
+                laterActivity.activity->front().sourceAddress.empty() && laterActivity.activity->front().sourcePort == 0 &&
+                laterActivity.activity->front().processId == 0 &&
                 counterValues(*laterActivity.counters) == firstValues,
             "Counter de-duplication consumed an activity report with the same Ping ID");
 
@@ -606,7 +714,7 @@ void exerciseCounters(UiService& service, protocol::UI::Stub& stub)
     stats->set_accepted(2);
     stats->set_dns_responses(1);
     sendPing();
-    constexpr std::array<uint64_t, 7> lowerValues {0, 2, 0, 0, 1, 0, 0};
+    constexpr std::array<uint64_t, 9> lowerValues {0, 2, 0, 0, 1, 0, 0, 0, 0};
     const auto lowered = service.state().counters;
     require(lowered && counterValues(*lowered) == lowerValues && lowered->receivedAt > verified.counters->receivedAt,
             "A fresh report with lower daemon counters did not replace the snapshot");
@@ -718,10 +826,76 @@ void exerciseSystemFirewallMixed(UiService& service, protocol::UI::Stub& stub)
     }, true);
 }
 
-template <typename Exercise>
-void withService(Exercise run, UiService::RuleRequests& requests)
+void exerciseVerifiedStartup(UiService& service, protocol::UI::Stub& stub)
 {
-    UiService service(requests);
+    protocol::ClientConfig config;
+    config.set_isfirewallrunning(true);
+    grpc::ClientContext subscription;
+    protocol::ClientConfig subscribed;
+    require(stub.Subscribe(&subscription, config, &subscribed).ok() && subscribed.config().empty(),
+            "Verified startup changed daemon configuration");
+    require(!service.state().ready, "Version identity skipped the notification greeting");
+
+    grpc::ClientContext streamContext;
+    auto stream = stub.Notifications(&streamContext);
+    const auto closeStream = qScopeGuard([&] {
+        streamContext.TryCancel();
+        stream->Finish();
+    });
+    require(stream->Write(protocol::NotificationReply()), "Could not greet the verified startup stream");
+    const auto until = std::chrono::steady_clock::now() + 2s;
+    while (!service.state().ready && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(1ms);
+    }
+    require(service.state().ready && !service.state().counters, "Verified startup waited for a heartbeat");
+
+    protocol::Rule reply;
+    auto decision = std::async(std::launch::async, [&] { return ask(stub, reply); });
+    const auto prompt = waitForPrompt(service);
+    service.decide(prompt.id, Decision::Deny, Duration::Once);
+    require(decision.get().ok() && reply.action() == "deny" && reply.duration() == "once",
+            "The verified daemon could not receive its first decision before a heartbeat");
+
+    protocol::PingRequest ping;
+    ping.mutable_stats()->set_daemon_version("unexpected");
+    grpc::ClientContext heartbeat;
+    protocol::PingReply pong;
+    require(stub.Ping(&heartbeat, ping, &pong).error_code() == grpc::StatusCode::FAILED_PRECONDITION &&
+                service.state().incompatible && !service.state().ready &&
+                ask(stub, reply).error_code() == grpc::StatusCode::FAILED_PRECONDITION,
+            "A later heartbeat could not revoke an incompatible startup identity");
+}
+
+void exerciseDelayedStartupVerification(UiService& service, protocol::UI::Stub& stub)
+{
+    protocol::ClientConfig config;
+    config.set_isfirewallrunning(true);
+    grpc::ClientContext subscription;
+    protocol::ClientConfig subscribed;
+    require(stub.Subscribe(&subscription, config, &subscribed).ok(), "Could not start the delayed verification session");
+    grpc::ClientContext streamContext;
+    auto stream = stub.Notifications(&streamContext);
+    const auto closeStream = qScopeGuard([&] {
+        streamContext.TryCancel();
+        stream->Finish();
+    });
+    require(stream->Write(protocol::NotificationReply()), "Could not greet the delayed verification stream");
+    protocol::Rule reply;
+    auto result = std::async(std::launch::async, [&] { return ask(stub, reply); });
+    require(result.wait_for(50ms) == std::future_status::timeout && !service.state().prompt,
+            "The cold-start request fell back or prompted before verification");
+    service.acceptVerifiedVersion();
+    const auto prompt = waitForPrompt(service);
+    service.decide(prompt.id, Decision::Deny, Duration::Once);
+    require(result.get().ok() && reply.action() == "deny",
+            "A stock startup request did not survive the verification window");
+}
+
+template <typename Exercise>
+void withService(Exercise run, UiService::RuleRequests& requests, bool verifiedVersion = false,
+                 bool waitForStartupVersion = false)
+{
+    UiService service(requests, verifiedVersion, waitForStartupVersion);
     grpc::ServerBuilder builder;
     builder.RegisterService(&service);
     auto server = builder.BuildAndStart();
@@ -736,10 +910,10 @@ void withService(Exercise run, UiService::RuleRequests& requests)
 }
 
 template <typename Exercise>
-void withService(Exercise run)
+void withService(Exercise run, bool verifiedVersion = false, bool waitForStartupVersion = false)
 {
     UiService::RuleRequests requests;
-    withService(std::move(run), requests);
+    withService(std::move(run), requests, verifiedVersion, waitForStartupVersion);
 }
 
 } // namespace
@@ -789,6 +963,8 @@ int main()
         require(requests.empty(), "The matching daemon inventory did not reconcile the request");
         withService([&](auto& service, auto& stub) { exerciseRuleLists(service, stub, ruleIds); });
         withService(exerciseCounters);
+        withService(exerciseVerifiedStartup, true);
+        withService(exerciseDelayedStartupVerification, false, true);
         withService([](auto& service, auto& stub) {
             exerciseSettings(service, stub,
                 R"({"DefaultAction":"deny","Firewall":"iptables","ProcMonitorMethod":"audit","InterceptUnknown":true})",

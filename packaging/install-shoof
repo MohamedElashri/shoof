@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Install the local Noble candidate and hand the stock daemon to shoof."""
+"""Install or upgrade shoof and connect it to stock OpenSnitch."""
 
 import argparse
 import fcntl
@@ -15,16 +15,22 @@ import subprocess
 import sys
 import tempfile
 
-PACKAGE_VERSION = "0.1.0~rc4"
-PACKAGE_NAME = f"shoof_{PACKAGE_VERSION}_amd64.deb"
-PACKAGE_SHA256 = "2f829ee26feb8066c1093db6423c6d1abe460fc9d76aa3090706627a671f24a0"
+PACKAGE_VERSION = "0.1.0"
+PACKAGE_FORMAT = "deb"
+PACKAGE_NAME = (f"shoof_{PACKAGE_VERSION}_amd64.deb" if PACKAGE_FORMAT == "deb"
+                else f"shoof-{PACKAGE_VERSION}-1.fc44.x86_64.rpm")
+PACKAGE_SHA256 = ""
 STOCK_VERSION = "1.8.0-1"
 STOCK_ADDRESS = "unix:///tmp/osui.sock"
+STOCK_DEB_UNIT_SHA256 = "5cd79282801184b6ca478249d421dc23536f6c87fcd4f5ea0fc5546bf03e17b0"
 CONFIG = Path("/etc/opensnitchd/default-config.json")
 LAUNCHER = Path("/usr/bin/shoof")
 STATE_DIR = Path("/var/lib/shoof")
 RECEIPT = STATE_DIR / "installation.json"
 AUTOSTART = Path("/etc/xdg/autostart/shoof-managed.desktop")
+DAEMON_IDENTITY = Path("/run/shoof-daemon-identity")
+VERIFY_DAEMON = Path("/usr/libexec/shoof-verify-daemon")
+START_VERIFICATION = Path("/etc/systemd/system/opensnitch.service.d/90-shoof-verify-daemon.conf")
 ENV_NAMES = ("XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY",
              "XDG_DATA_HOME", "DBUS_SESSION_BUS_ADDRESS")
 MAX_FILE_SIZE = 64 * 1024
@@ -33,6 +39,9 @@ MAX_PACKAGE_SIZE = 4 * 1024 * 1024
 
 class InstallError(Exception):
     pass
+
+
+# Fedora backend insertion point
 
 
 def destination(uid):
@@ -87,7 +96,9 @@ def write_file(path, data, previous=None):
                 _, info = previous
                 os.fchown(file.fileno(), info.st_uid, info.st_gid)
                 os.fchmod(file.fileno(), stat.S_IMODE(info.st_mode))
-            elif path == AUTOSTART:
+                if PACKAGE_FORMAT == "rpm" and path == CONFIG:
+                    preserve_config_label(path, info, file.fileno())
+            elif path in (AUTOSTART, START_VERIFICATION):
                 os.fchmod(file.fileno(), 0o644)
             file.write(data)
             file.flush()
@@ -161,6 +172,12 @@ def query(*command):
     return result.stdout.strip()
 
 
+def installed_shoof():
+    if PACKAGE_FORMAT == "rpm":
+        return f"installed {installed_version()}"
+    return query("/usr/bin/dpkg-query", "-W", "-f=${db:Status-Status} ${Version}", "shoof")
+
+
 def install_package(package):
     fd = os.open(package, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     with os.fdopen(fd, "rb") as file:
@@ -181,12 +198,19 @@ def install_package(package):
         staged.write_bytes(data)
         staged.chmod(0o644)
         stage.chmod(0o755)
+        if PACKAGE_FORMAT == "rpm":
+            install_staged_package(staged, PACKAGE_VERSION)
+            return
         subprocess.run(["/usr/bin/apt-get", "install", "-y", "--no-install-recommends",
                         "--no-remove", str(staged)], check=True)
+    if installed_shoof() != f"installed {PACKAGE_VERSION}":
+        raise InstallError(f"APT did not confirm that shoof {PACKAGE_VERSION} is installed.")
 
 
-def stock_daemon():
-    if query("/usr/bin/dpkg-query", "-W", "-f=${db:Status-Status} ${Version}", "opensnitch") != (
+def stock_daemon(uid):
+    if PACKAGE_FORMAT == "rpm":
+        verify_stock_package()
+    elif query("/usr/bin/dpkg-query", "-W", "-f=${db:Status-Status} ${Version}", "opensnitch") != (
             f"installed {STOCK_VERSION}"):
         raise InstallError(f"Automatic setup requires stock OpenSnitch {STOCK_VERSION}.")
     pid = query("/usr/bin/systemctl", "show", "-p", "MainPID", "--value", "opensnitch.service")
@@ -197,11 +221,87 @@ def stock_daemon():
             or (proc / "cmdline").read_bytes() != b"/usr/bin/opensnitchd\0"):
         raise InstallError("OpenSnitch has custom service arguments or is running under an unexpected account.")
     fragment = query("/usr/bin/systemctl", "show", "-p", "FragmentPath", "--value", "opensnitch.service")
-    drop_ins = query("/usr/bin/systemctl", "show", "-p", "DropInPaths", "--value", "opensnitch.service")
+    drop_ins = query("/usr/bin/systemctl", "show", "-p", "DropInPaths", "--value", "opensnitch.service").split()
+    if PACKAGE_FORMAT == "rpm":
+        drop_ins = [path for path in drop_ins if not is_verified_vendor_dropin(path)]
+    approved_drop_in = (drop_ins == [str(START_VERIFICATION)]
+                        and optional_file(START_VERIFICATION) == start_verifier(uid))
     if fragment not in ("/usr/lib/systemd/system/opensnitch.service",
-                        "/lib/systemd/system/opensnitch.service") or drop_ins:
+                        "/lib/systemd/system/opensnitch.service") or (drop_ins and not approved_drop_in):
         raise InstallError("OpenSnitch has a custom system service.")
+    if PACKAGE_FORMAT == "deb":
+        unit, _ = read_regular(Path(fragment))
+        if hashlib.sha256(unit).hexdigest() != STOCK_DEB_UNIT_SHA256:
+            raise InstallError("OpenSnitch's systemd unit does not match the upstream DEB.")
     return pid
+
+
+def start_verifier(uid):
+    return ("[Service]\n"
+            f"ExecStartPost=-{VERIFY_DAEMON} ${{MAINPID}} {uid}\n").encode("ascii")
+
+
+def publish_daemon_identity(uid, pid):
+    subprocess.run([str(VERIFY_DAEMON), pid, str(uid)], check=True, timeout=10)
+
+
+def daemon_reload():
+    subprocess.run(["/usr/bin/systemctl", "daemon-reload"], check=True, timeout=15)
+
+
+def start_verification_loaded():
+    drop_ins = query("/usr/bin/systemctl", "show", "-p", "DropInPaths", "--value", "opensnitch.service")
+    return str(START_VERIFICATION) in drop_ins.split()
+
+
+def install_start_verification(uid):
+    _, helper = read_regular(VERIFY_DAEMON)
+    if not helper.st_mode & stat.S_IXUSR:
+        raise InstallError("The installed OpenSnitch verifier is not executable.")
+    root_directory(START_VERIFICATION.parent.parent)
+    START_VERIFICATION.parent.mkdir(mode=0o755, exist_ok=True)
+    root_directory(START_VERIFICATION.parent)
+    if any(path != START_VERIFICATION for path in START_VERIFICATION.parent.glob("*.conf")):
+        raise InstallError("OpenSnitch has custom systemd drop-ins.")
+    current = optional_file(START_VERIFICATION)
+    data = start_verifier(uid)
+    if current is not None:
+        if current != data:
+            raise InstallError("The existing OpenSnitch verification drop-in needs review.")
+        if not start_verification_loaded():
+            daemon_reload()
+        return
+    write_file(START_VERIFICATION, data)
+    try:
+        daemon_reload()
+    except (OSError, subprocess.SubprocessError):
+        if optional_file(START_VERIFICATION) == data:
+            START_VERIFICATION.unlink()
+            sync_directory(START_VERIFICATION.parent)
+        raise
+
+
+def remove_start_verification(uid):
+    current = optional_file(START_VERIFICATION)
+    if current is None:
+        if start_verification_loaded():
+            daemon_reload()
+        return
+    if current != start_verifier(uid):
+        raise InstallError("The stock address is restored. The modified OpenSnitch verification drop-in needs review.")
+    START_VERIFICATION.unlink()
+    sync_directory(START_VERIFICATION.parent)
+    daemon_reload()
+
+
+def clear_daemon_identity(uid):
+    try:
+        content, _ = read_regular(DAEMON_IDENTITY)
+    except FileNotFoundError:
+        return
+    if content.startswith(f"1.8.0 {uid} ".encode()):
+        DAEMON_IDENTITY.unlink()
+        sync_directory(DAEMON_IDENTITY.parent)
 
 
 def check_runtime(uid, env):
@@ -246,6 +346,8 @@ def restore(uid):
         change_address(config, current, STOCK_ADDRESS)
     elif current != STOCK_ADDRESS:
         raise InstallError("OpenSnitch now uses another GUI address. Setup left it in place.")
+    remove_start_verification(uid)
+    clear_daemon_identity(uid)
     entry = optional_file(AUTOSTART)
     if entry is not None and entry != autostart_entry(uid):
         raise InstallError("The stock address is restored. The modified autostart entry needs review.")
@@ -257,6 +359,47 @@ def restore(uid):
     print("Restored the original OpenSnitch GUI address.")
 
 
+def upgrade(uid, package, env, config):
+    status, _, version = installed_shoof().partition(" ")
+    if status != "installed" or not version:
+        raise InstallError("The package manager does not report a fully installed shoof package.")
+    if version == PACKAGE_VERSION:
+        check_local_auth(config[0])
+        check_runtime(uid, env)
+        daemon_pid = stock_daemon(uid)
+        publish_daemon_identity(uid, daemon_pid)
+        install_start_verification(uid)
+        print("OpenSnitch is already set up for shoof.")
+        return
+    if PACKAGE_FORMAT == "rpm":
+        newer = version_key(version) < version_key(PACKAGE_VERSION)
+    else:
+        ordering = subprocess.run(["/usr/bin/dpkg", "--compare-versions", version, "lt", PACKAGE_VERSION],
+                                  check=False)
+        if ordering.returncode not in (0, 1):
+            raise InstallError("Could not compare the installed and candidate shoof versions.")
+        newer = ordering.returncode == 0
+    if not newer:
+        raise InstallError(f"shoof {version} is already installed. This installer only upgrades to a newer version.")
+
+    check_local_auth(config[0])
+    daemon_pid = stock_daemon(uid)
+    check_runtime(uid, env)
+    try:
+        install_package(package)
+    except subprocess.SubprocessError:
+        raise InstallError("The package upgrade did not complete. The managed connection was left in place.") from None
+    if stock_daemon(uid) != daemon_pid:
+        raise InstallError("The OpenSnitch service changed during the package upgrade.")
+    if (read_regular(CONFIG)[0] != config[0] or optional_file(RECEIPT) != receipt_data(uid)
+            or optional_file(AUTOSTART) != autostart_entry(uid)):
+        raise InstallError("The managed connection changed during the package upgrade. Review OpenSnitch setup.")
+    publish_daemon_identity(uid, daemon_pid)
+    install_start_verification(uid)
+    print(f"Upgraded shoof to {PACKAGE_VERSION}. The update takes effect when shoof next starts.")
+    print("If shoof is open, quit and reopen it.")
+
+
 def install(account, package, env):
     uid = account.pw_uid
     config = read_regular(CONFIG)
@@ -264,21 +407,18 @@ def install(account, package, env):
     stored = optional_file(RECEIPT)
     entry = optional_file(AUTOSTART)
     if stored == receipt_data(uid) and current == destination(uid) and entry == autostart_entry(uid):
-        installed = query("/usr/bin/dpkg-query", "-W", "-f=${db:Status-Status} ${Version}", "shoof")
-        if installed != f"installed {PACKAGE_VERSION}":
-            raise InstallError("Restore the former OpenSnitch frontend before installing another candidate.")
-        print("OpenSnitch is already set up for shoof.")
+        upgrade(uid, package, env, config)
         return
     if stored is not None or entry is not None:
         raise InstallError("An existing shoof setup must be restored before it can be installed again.")
     if current != STOCK_ADDRESS:
         raise InstallError("Automatic setup requires the stock OpenSnitch GUI address.")
     check_local_auth(config[0])
-    daemon_pid = stock_daemon()
+    daemon_pid = stock_daemon(uid)
     check_runtime(uid, env)
     check_stock_socket(uid)
     install_package(package)
-    if stock_daemon() != daemon_pid:
+    if stock_daemon(uid) != daemon_pid:
         raise InstallError("The OpenSnitch service changed during package installation.")
     env.update(HOME=account.pw_dir, USER=account.pw_name, LOGNAME=account.pw_name,
                PATH="/usr/bin:/bin")
@@ -296,9 +436,11 @@ def install(account, package, env):
             os.close(write_fd)
         expect_status(read_fd, b"L", 12)
         write_file(RECEIPT, receipt_data(uid))
+        publish_daemon_identity(uid, daemon_pid)
+        install_start_verification(uid)
         change_address(config, STOCK_ADDRESS, destination(uid))
         expect_status(read_fd, b"C", 25)
-        if stock_daemon() != daemon_pid:
+        if stock_daemon(uid) != daemon_pid:
             raise InstallError("The OpenSnitch service changed during the GUI switch.")
         write_file(AUTOSTART, autostart_entry(uid))
     except (Exception, KeyboardInterrupt):
@@ -328,6 +470,8 @@ def main():
     args = parser.parse_args()
     if args.restore and args.package:
         parser.error("--restore takes no package argument")
+    if not args.restore and not PACKAGE_SHA256:
+        parser.error("Use the matching installer from GitHub Releases.")
     script = Path(__file__).resolve()
     if os.geteuid() != 0:
         if args.desktop_env is not None:
@@ -346,7 +490,9 @@ def main():
         raise InstallError("Invalid desktop session environment.")
 
     signal.signal(signal.SIGTERM, interrupted)
-    for path in (CONFIG.parent, STATE_DIR.parent, AUTOSTART.parent):
+    if PACKAGE_FORMAT == "rpm":
+        check_release()
+    for path in (CONFIG.parent, STATE_DIR.parent, AUTOSTART.parent, DAEMON_IDENTITY.parent):
         root_directory(path)
     STATE_DIR.mkdir(mode=0o700, exist_ok=True)
     root_directory(STATE_DIR)

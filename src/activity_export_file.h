@@ -3,4 +3,4 @@
 #include <QByteArray>
 #include <QString>
 
-QString writeActivityExport(const QString& path, const QByteArray& json);
+QString writePrivateExport(const QString& path, const QByteArray& contents);

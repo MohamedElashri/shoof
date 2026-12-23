@@ -1,8 +1,11 @@
 #include "dashboard.h"
 #include "activity_export_file.h"
 #include "activity_note.h"
+#include "blocklist_draft.h"
+#include "rule_draft.h"
 
 #include <QAction>
+#include <QApplication>
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
@@ -25,6 +28,8 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QMouseEvent>
+#include <QPainter>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollBar>
@@ -35,12 +40,14 @@
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QThread>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include <arpa/inet.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <limits>
 #include <map>
 #include <memory>
@@ -57,6 +64,7 @@ constexpr int ruleDetailsRole = Qt::UserRole + 2;
 constexpr std::size_t listSourceLimit = 250;
 
 enum class ActionFilter { All, Allowed, Denied, Other };
+using ActivityInterval = std::pair<std::int64_t, std::int64_t>;
 
 bool matchesReportedAction(ActionFilter filter, const std::string& action)
 {
@@ -87,6 +95,8 @@ constexpr std::array daemonCounterFields {
     CounterField {"DNS responses", "daemonDnsResponses", &DaemonCounters::dnsResponses},
     CounterField {"Rule hits", "daemonRuleHits", &DaemonCounters::ruleHits},
     CounterField {"Rule misses", "daemonRuleMisses", &DaemonCounters::ruleMisses},
+    CounterField {"Reported rules", "daemonRuleCount", &DaemonCounters::ruleCount},
+    CounterField {"Uptime (seconds)", "daemonUptimeSeconds", &DaemonCounters::uptimeSeconds},
 };
 
 QTableWidget* makeTable(const QString& name, const QStringList& headers, QWidget* parent)
@@ -158,6 +168,15 @@ bool hasDestinationIdentity(const ActivityRow& row)
            isNumericAddress(row.address);
 }
 
+bool hasExactReportedHost(const std::string& host)
+{
+    // Display text can contain escapes or an ellipsis. Those forms cannot identify a host.
+    return !host.empty() && host.size() <= 255 && !host.starts_with('.') &&
+           host.find("..") == std::string::npos &&
+           host.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._") ==
+               std::string::npos;
+}
+
 QString destination(const ActivityRow& row)
 {
     const auto address = endpointAddress(row.address, row.port);
@@ -173,6 +192,14 @@ QString observedAt(std::int64_t unixNano)
     return unixNano > 0
         ? QDateTime::fromMSecsSinceEpoch(unixNano / 1'000'000).toString("yyyy-MM-dd HH:mm:ss")
         : QString();
+}
+
+QString intervalTimestamp(std::int64_t unixNano)
+{
+    constexpr auto nanosPerSecond = 1'000'000'000;
+    const auto second = QDateTime::fromSecsSinceEpoch(unixNano / nanosPerSecond);
+    return QString("%1.%2 %3").arg(second.toString("yyyy-MM-dd HH:mm:ss"))
+        .arg(unixNano % nanosPerSecond, 9, 10, QLatin1Char('0')).arg(second.timeZoneAbbreviation());
 }
 
 QString displayUid(std::uint32_t uid)
@@ -195,7 +222,179 @@ QJsonObject activityExportRow(const ActivityRow& row)
     };
 }
 
+QFileDialog* jsonExportDialog(QWidget* parent, const QString& title, const QString& fileName)
+{
+    auto* dialog = new QFileDialog(parent, title, QDir::homePath(), "JSON files (*.json)");
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setAcceptMode(QFileDialog::AcceptSave);
+    dialog->setOption(QFileDialog::DontConfirmOverwrite);
+    dialog->setOption(QFileDialog::DontResolveSymlinks);
+    dialog->setDefaultSuffix("json");
+    dialog->selectFile(fileName);
+    return dialog;
+}
+
 } // namespace
+
+class ActivityTrend final : public QWidget {
+public:
+    ActivityTrend(QWidget* parent, std::function<void(std::optional<ActivityInterval>)> finishSelection)
+        : QWidget(parent), finishSelection_(std::move(finishSelection))
+    {
+        setObjectName("activityTrend");
+        setAccessibleName("Shown observations by time");
+        setToolTip("Drag across the chart to select a time interval.");
+        setFixedHeight(2 * fontMetrics().height() + 22);
+        hide();
+    }
+
+    void setObservations(const std::vector<std::int64_t>& timestamps, bool limitTime,
+                         std::int64_t earliest, std::int64_t latest)
+    {
+        // Keep the displayed observations and time scale stable while a selection is in progress.
+        if (drag_) {
+            return;
+        }
+        setVisible(!timestamps.empty());
+        if (timestamps.empty()) {
+            setAccessibleDescription({});
+            axisBounds_ = {};
+            return;
+        }
+        if (!limitTime) {
+            const auto [first, last] = std::ranges::minmax(timestamps);
+            earliest = first;
+            latest = last;
+        }
+        axisBounds_ = {earliest, latest};
+        setCursor(earliest < latest ? Qt::CrossCursor : Qt::ArrowCursor);
+        start_ = observedAt(earliest);
+        end_ = observedAt(latest);
+        bins_.fill(0);
+        const auto span = latest - earliest;
+        const auto bucketWidth = span / binCount + 1;
+        for (const auto time : timestamps) {
+            ++bins_[std::min<std::int64_t>((time - earliest) / bucketWidth, binCount - 1)];
+        }
+        peak_ = std::ranges::max(bins_);
+        setAccessibleDescription(QString("Showing %1 %2 with reported timestamps from %3 to %4. Peak %5 per interval.")
+                                     .arg(timestamps.size())
+                                     .arg(timestamps.size() == 1 ? "observation" : "observations", start_, end_)
+                                     .arg(peak_));
+        update();
+    }
+
+protected:
+    void mousePressEvent(QMouseEvent* event) override
+    {
+        if (event->button() != Qt::LeftButton || axisBounds_.first >= axisBounds_.second || width() < 2) {
+            return QWidget::mousePressEvent(event);
+        }
+        const int right = width() - 1;
+        const int x = std::clamp(event->position().toPoint().x(), 0, right);
+        drag_ = Drag {x, x, right};
+        event->accept();
+    }
+
+    void mouseMoveEvent(QMouseEvent* event) override
+    {
+        if (!drag_) {
+            return QWidget::mouseMoveEvent(event);
+        }
+        drag_->current = std::clamp(event->position().toPoint().x(), 0, drag_->right);
+        update();
+    }
+
+    void mouseReleaseEvent(QMouseEvent* event) override
+    {
+        if (event->button() != Qt::LeftButton || !drag_) {
+            return QWidget::mouseReleaseEvent(event);
+        }
+        const auto drag = *drag_;
+        const int released = std::clamp(event->position().toPoint().x(), 0, drag.right);
+        const auto [left, right] = std::minmax(drag.start, released);
+        std::optional<ActivityInterval> selection;
+        if (right - left >= QApplication::startDragDistance()) {
+            const auto span = axisBounds_.second - axisBounds_.first;
+            const auto timestamp = [&](int x) {
+                return axisBounds_.first + span / drag.right * x + (span % drag.right) * x / drag.right;
+            };
+            const auto first = timestamp(left);
+            const auto last = timestamp(right);
+            if (first < last) {
+                selection = ActivityInterval {first, last};
+            }
+        }
+        drag_.reset();
+        update();
+        finishSelection_(selection);
+        event->accept();
+    }
+
+    bool event(QEvent* event) override
+    {
+        if (event->type() == QEvent::UngrabMouse && drag_) {
+            drag_.reset();
+            update();
+            finishSelection_(std::nullopt);
+        }
+        return QWidget::event(event);
+    }
+
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter painter(this);
+        const int lineHeight = fontMetrics().height();
+        const QRect heading(0, 0, width(), lineHeight);
+        painter.setPen(palette().color(QPalette::WindowText));
+        painter.drawText(heading, Qt::AlignLeft, accessibleName());
+        painter.drawText(heading, Qt::AlignRight, QString("Peak %1 per interval").arg(peak_));
+
+        const int baseline = height() - lineHeight - 3;
+        const int barAreaHeight = baseline - lineHeight - 3;
+        painter.setPen(palette().color(QPalette::Mid));
+        painter.drawLine(0, baseline, width(), baseline);
+        const auto fill = palette().color(QPalette::Highlight);
+        for (int index = 0; index < binCount; ++index) {
+            if (bins_[index] == 0) {
+                continue;
+            }
+            const int left = width() * index / binCount;
+            const int right = width() * (index + 1) / binCount;
+            const int barHeight = std::max(1, barAreaHeight * bins_[index] / peak_);
+            painter.fillRect(left, baseline - barHeight, std::max(1, right - left - 2), barHeight, fill);
+        }
+        if (drag_) {
+            const auto [left, right] = std::minmax(drag_->start, drag_->current);
+            auto selection = fill;
+            selection.setAlpha(70);
+            painter.fillRect(left, lineHeight, right - left + 1, baseline - lineHeight, selection);
+        }
+
+        const QRect labels(0, height() - lineHeight, width(), lineHeight);
+        painter.setPen(palette().color(QPalette::WindowText));
+        painter.drawText(labels, Qt::AlignLeft, start_);
+        if (end_ != start_) {
+            painter.drawText(labels, Qt::AlignRight, end_);
+        }
+    }
+
+private:
+    struct Drag {
+        int start;
+        int current;
+        int right;
+    };
+
+    static constexpr int binCount = 16;
+    std::array<int, binCount> bins_ {};
+    int peak_ = 0;
+    QString start_;
+    QString end_;
+    std::function<void(std::optional<ActivityInterval>)> finishSelection_;
+    ActivityInterval axisBounds_ {};
+    std::optional<Drag> drag_;
+};
 
 Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> quit,
                      std::function<void()> clearActivity, std::function<void(bool)> saveActivity,
@@ -297,8 +496,53 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     actionFilter_->setObjectName("activityActionFilter");
     actionFilter_->addItems({"All actions", "Allowed", "Denied", "Other or unavailable"});
     actionFilter_->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
-    filters->addRow("Reported act&ion", actionFilter_);
+    auto* reportedFilters = new QHBoxLayout;
+    reportedFilters->addWidget(actionFilter_);
+    auto* timeLabel = new QLabel("&Time range", activityPage_);
+    timeFilter_ = new QComboBox(activityPage_);
+    timeFilter_->setObjectName("activityTimeFilter");
+    timeFilter_->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    timeFilter_->addItem("All time", 0);
+    timeFilter_->addItem("Last 5 minutes", 5 * 60);
+    timeFilter_->addItem("Last hour", 60 * 60);
+    timeFilter_->addItem("Last 24 hours", 24 * 60 * 60);
+    timeLabel->setBuddy(timeFilter_);
+    reportedFilters->addWidget(timeLabel);
+    reportedFilters->addWidget(timeFilter_);
+    auto* hostLabel = new QLabel("Reported &host", activityPage_);
+    hostFilter_ = new QComboBox(activityPage_);
+    hostFilter_->setObjectName("activityHostFilter");
+    hostFilter_->setToolTip("Match the exact hostname reported by OpenSnitch.");
+    hostFilter_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    hostFilter_->setMinimumContentsLength(12);
+    hostFilter_->addItem("All hosts");
+    hostFilter_->setEnabled(false);
+    hostLabel->setBuddy(hostFilter_);
+    reportedFilters->addWidget(hostLabel);
+    reportedFilters->addWidget(hostFilter_, 1);
+    auto* actionLabel = new QLabel("Reported act&ion", activityPage_);
+    actionLabel->setBuddy(actionFilter_);
+    filters->addRow(actionLabel, reportedFilters);
     activityLayout->addLayout(filters);
+    activityTimeRefresh_ = new QTimer(this);
+    activityTimeRefresh_->setInterval(std::chrono::seconds(5));
+    activityTrend_ = new ActivityTrend(activityPage_, [this](const std::optional<ActivityInterval>& interval) {
+        if (interval) {
+            const QSignalBlocker block(timeFilter_);
+            if (!activityInterval_) {
+                timeFilter_->addItem("Selected interval");
+            }
+            activityInterval_ = interval;
+            const int selected = timeFilter_->count() - 1;
+            const auto dates = QString("%1 to %2").arg(intervalTimestamp(interval->first),
+                                                        intervalTimestamp(interval->second));
+            timeFilter_->setItemData(selected, dates, Qt::ToolTipRole);
+            timeFilter_->setCurrentIndex(selected);
+            timeFilter_->setToolTip(dates);
+        }
+        refreshActivity();
+    });
+    activityLayout->addWidget(activityTrend_);
     auto* activityPanels = new QSplitter(Qt::Vertical, activityPage_);
     activity_ = makeTable("Observed connections",
                           {"Observed at", "Executable", "Destination", "Protocol", "UID", "Action", "Note"},
@@ -332,6 +576,11 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     showActivityDetails->setObjectName("showActivityDetails");
     showActivityDetails->setCheckable(true);
     activityActions->addWidget(showActivityDetails);
+    findActivityRule_ = new QPushButton("Find reported rule", activityPage_);
+    findActivityRule_->setObjectName("findActivityRule");
+    findActivityRule_->setToolTip("Find the same name in the rule inventory OpenSnitch reported at connection.");
+    findActivityRule_->setEnabled(false);
+    activityActions->addWidget(findActivityRule_);
     editActivityNote_ = new QPushButton("Edit &note...", activityPage_);
     editActivityNote_->setEnabled(false);
     activityActions->addWidget(editActivityNote_);
@@ -418,6 +667,10 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     ruleFilters->addLayout(ruleSearchForm, 1);
     ruleListsOnly_ = new QCheckBox("Rules that use lists", rulesPage_);
     ruleFilters->addWidget(ruleListsOnly_);
+    auto* draftRuleButton = new QPushButton("Draft rule...", rulesPage_);
+    draftRuleButton->setObjectName("draftRule");
+    ruleFilters->addWidget(draftRuleButton);
+    connect(draftRuleButton, &QPushButton::clicked, this, [this] { draftRule(); });
     rulesLayout->addLayout(ruleFilters);
 
     auto* rulePanels = new QSplitter(Qt::Vertical, rulesPage_);
@@ -461,6 +714,10 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     viewListRules_ = new QPushButton("View rules", listSourcesPage);
     viewListRules_->setEnabled(false);
     listActions->addWidget(viewListRules_);
+    auto* prepareList = new QPushButton("Prepare list...", listSourcesPage);
+    prepareList->setObjectName("prepareBlocklist");
+    listActions->addWidget(prepareList);
+    connect(prepareList, &QPushButton::clicked, this, [this] { showBlocklistDraft(this); });
     listSourcesLayout->addLayout(listActions);
     tabs_->addTab(listSourcesPage, "List so&urces");
 
@@ -515,7 +772,7 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
                                  "daemonInterceptUnknown");
     settingsLayout->addLayout(settingsForm);
 
-    auto* counterBox = new QGroupBox("Connection counters", settingsPage);
+    auto* counterBox = new QGroupBox("Daemon statistics", settingsPage);
     auto* counterLayout = new QVBoxLayout(counterBox);
     daemonCounterStatus_ = new QLabel(counterBox);
     daemonCounterStatus_->setObjectName("daemonCounterStatus");
@@ -602,11 +859,20 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     connect(noteFilter_, &QLineEdit::textChanged, this, &Dashboard::refreshActivity);
     connect(notesOnly_, &QCheckBox::toggled, this, &Dashboard::refreshActivity);
     connect(actionFilter_, &QComboBox::currentIndexChanged, this, &Dashboard::refreshActivity);
+    connect(timeFilter_, &QComboBox::currentIndexChanged, this, [this](int index) {
+        if (activityInterval_ && index != timeFilter_->count() - 1) {
+            clearActivityInterval();
+        }
+        refreshActivity();
+    });
+    connect(hostFilter_, &QComboBox::currentIndexChanged, this, &Dashboard::refreshActivity);
+    connect(activityTimeRefresh_, &QTimer::timeout, this, &Dashboard::refreshActivity);
     connect(activity_, &QTableWidget::itemSelectionChanged, this, &Dashboard::refreshActivitySelection);
     connect(showActivityDetails, &QPushButton::toggled, this, [this](bool show) {
         activityDetails_->setVisible(show);
         refreshActivitySelection();
     });
+    connect(findActivityRule_, &QPushButton::clicked, this, &Dashboard::showActivityRule);
     connect(editActivityNote_, &QPushButton::clicked, this, [this, saveActivityNote = std::move(saveActivityNote)] {
         editActivityNote(saveActivityNote);
     });
@@ -669,6 +935,7 @@ void Dashboard::setActivity(const std::vector<ActivityRow>& activity)
     }
     refreshApplications();
     refreshDestinations();
+    refreshReportedHosts();
     refreshActivity();
 }
 
@@ -746,6 +1013,7 @@ void Dashboard::setRules(const std::vector<RuleRow>& rules, bool truncated)
     const auto* selected = rules_->item(rules_->currentRow(), 0);
     const auto selectedId = selected && selected->isSelected() ? selected->data(Qt::UserRole) : QVariant();
     const QSignalBlocker block(rules_);
+    ruleRowsByName_.clear();
     rules_->setRowCount(0);
     rules_->setRowCount(static_cast<int>(rules.size()));
     int selectedRow = -1;
@@ -760,6 +1028,12 @@ void Dashboard::setRules(const std::vector<RuleRow>& rules, bool truncated)
         item(rules_, index, 2, QString::fromStdString(row.duration));
         item(rules_, index, 3, QString::fromStdString(row.match));
         item(rules_, index, 4, QString::fromStdString(row.state));
+        if (!truncated && !row.lookupName.empty()) {
+            const auto [entry, inserted] = ruleRowsByName_.try_emplace(row.lookupName, index);
+            if (!inserted) {
+                entry->second = -1;
+            }
+        }
         if (selectedId.isValid() && selectedId == id) {
             selectedRow = index;
         }
@@ -769,6 +1043,7 @@ void Dashboard::setRules(const std::vector<RuleRow>& rules, bool truncated)
     }
     setListSources(rules, truncated);
     refreshRuleFilter();
+    refreshActivitySelection();
 }
 
 void Dashboard::setListSources(const std::vector<RuleRow>& rules, bool truncated)
@@ -1187,6 +1462,31 @@ const Dashboard::DestinationKey& Dashboard::destinationKey(const QTableWidgetIte
     return visibleDestinations_[cell.data(destinationIndexRole).toInt()];
 }
 
+void Dashboard::refreshReportedHosts()
+{
+    std::set<std::string> hosts;
+    for (const auto& row : activityRows_) {
+        if (hasExactReportedHost(row.host)) {
+            hosts.insert(row.host);
+        }
+    }
+    if (hosts == reportedHosts_) {
+        return;
+    }
+
+    reportedHosts_ = std::move(hosts);
+    const auto selected = hostFilter_->currentData();
+    const QSignalBlocker block(hostFilter_);
+    while (hostFilter_->count() > 1) {
+        hostFilter_->removeItem(hostFilter_->count() - 1);
+    }
+    for (const auto& host : reportedHosts_) {
+        hostFilter_->addItem(QString::fromStdString(host), QByteArray::fromStdString(host));
+    }
+    hostFilter_->setCurrentIndex(std::max(0, hostFilter_->findData(selected)));
+    hostFilter_->setEnabled(!reportedHosts_.empty());
+}
+
 void Dashboard::showApplicationActivity(int row)
 {
     const auto* selected = applications_->item(row, 0);
@@ -1234,14 +1534,30 @@ void Dashboard::showScopedActivity()
     const QSignalBlocker blockNote(noteFilter_);
     const QSignalBlocker blockNotesOnly(notesOnly_);
     const QSignalBlocker blockAction(actionFilter_);
+    const QSignalBlocker blockTime(timeFilter_);
+    const QSignalBlocker blockHost(hostFilter_);
     executableFilter_->clear();
     destinationFilter_->clear();
     noteFilter_->clear();
     notesOnly_->setChecked(false);
     actionFilter_->setCurrentIndex(static_cast<int>(ActionFilter::All));
+    timeFilter_->setCurrentIndex(0);
+    clearActivityInterval();
+    hostFilter_->setCurrentIndex(0);
     refreshActivity();
     tabs_->setCurrentWidget(activityPage_);
     activity_->setFocus();
+}
+
+void Dashboard::clearActivityInterval()
+{
+    if (!activityInterval_) {
+        return;
+    }
+    activityInterval_.reset();
+    const QSignalBlocker block(timeFilter_);
+    timeFilter_->removeItem(timeFilter_->count() - 1);
+    timeFilter_->setToolTip({});
 }
 
 void Dashboard::clearApplicationScope()
@@ -1269,15 +1585,32 @@ void Dashboard::refreshActivity()
     const auto noteText = noteFilter_->text().trimmed();
     const bool notesOnly = notesOnly_->isChecked();
     const auto action = static_cast<ActionFilter>(actionFilter_->currentIndex());
+    const auto host = hostFilter_->currentData().toByteArray().toStdString();
+    const auto timeRange = std::chrono::seconds(timeFilter_->currentData().toInt());
+    const bool rollingTime = timeRange.count() != 0;
+    const bool limitTime = rollingTime || activityInterval_.has_value();
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    const auto latest = activityInterval_ ? activityInterval_->second
+        : std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+    const auto earliest = activityInterval_ ? activityInterval_->first
+        : std::chrono::duration_cast<std::chrono::nanoseconds>(now - timeRange).count();
+    if (!rollingTime || activityRows_.empty()) {
+        activityTimeRefresh_->stop();
+    } else if (!activityTimeRefresh_->isActive()) {
+        activityTimeRefresh_->start();
+    }
     const QSignalBlocker block(activity_);
     activity_->setRowCount(0);
     activity_->setRowCount(static_cast<int>(activityRows_.size()));
     visibleActivityRows_.clear();
+    std::vector<std::int64_t> timestamps;
+    timestamps.reserve(activityRows_.size());
     int rowIndex = 0;
     int selectedRow = -1;
     for (std::size_t index = 0; index < activityRows_.size(); ++index) {
         const auto& row = activityRows_[index];
-        if (!matchesReportedAction(action, row.action)) {
+        if (!matchesReportedAction(action, row.action) || (!host.empty() && row.host != host) ||
+            (limitTime && (row.unixNano <= 0 || row.unixNano < earliest || row.unixNano > latest))) {
             continue;
         }
         if (scopedApplication_ &&
@@ -1298,6 +1631,9 @@ void Dashboard::refreshActivity()
             continue;
         }
         visibleActivityRows_.push_back(index);
+        if (row.unixNano > 0 && row.unixNano <= latest) {
+            timestamps.push_back(row.unixNano);
+        }
         const QVariant id = QVariant::fromValue(static_cast<qulonglong>(row.id));
         item(activity_, rowIndex, 0, observedAt(row.unixNano))->setData(Qt::UserRole, id);
         item(activity_, rowIndex, 1, path);
@@ -1312,6 +1648,7 @@ void Dashboard::refreshActivity()
         ++rowIndex;
     }
     activity_->setRowCount(rowIndex);
+    activityTrend_->setObservations(timestamps, limitTime, earliest, latest);
     activityResults_->setText(QString("Showing %1 of %2 observations").arg(rowIndex).arg(activityRows_.size()));
     if (selectedRow != -1) {
         activity_->setCurrentCell(selectedRow, 0);
@@ -1326,6 +1663,32 @@ const ActivityRow* Dashboard::selectedActivity() const
     const auto row = activity_->currentRow();
     const auto* cell = activity_->item(row, 0);
     return cell && cell->isSelected() ? &activityRows_[visibleActivityRows_[row]] : nullptr;
+}
+
+int Dashboard::currentRuleRow(const ActivityRow& activity) const
+{
+    const auto match = ruleRowsByName_.find(activity.ruleName);
+    return match == ruleRowsByName_.end() ? -1 : match->second;
+}
+
+void Dashboard::showActivityRule()
+{
+    const auto* activity = selectedActivity();
+    const int row = activity ? currentRuleRow(*activity) : -1;
+    if (row < 0) {
+        return;
+    }
+
+    clearListSourceScope();
+    const QSignalBlocker blockSearch(ruleSearch_);
+    const QSignalBlocker blockLists(ruleListsOnly_);
+    ruleSearch_->clear();
+    ruleListsOnly_->setChecked(false);
+    refreshRuleFilter();
+    tabs_->setCurrentWidget(rulesPage_);
+    rules_->setCurrentCell(row, 0);
+    rules_->scrollToItem(rules_->item(row, 0));
+    rules_->setFocus();
 }
 
 void Dashboard::showActivityScopeMenu(const QPoint& position)
@@ -1355,6 +1718,19 @@ void Dashboard::showActivityScopeMenu(const QPoint& position)
         }
     });
     destination->setEnabled(hasDestinationIdentity(*row));
+    auto* host = menu->addAction("Filter by this reported host", menu, [this, stillSelected] {
+        if (const auto* selected = stillSelected(); selected && hasExactReportedHost(selected->host)) {
+            const auto key = QByteArray::fromStdString(selected->host);
+            hostFilter_->setCurrentIndex(hostFilter_->findData(key));
+        }
+    });
+    host->setEnabled(hasExactReportedHost(row->host));
+    menu->addSeparator();
+    menu->addAction("Draft rule for this connection...", menu, [this, stillSelected] {
+        if (const auto* selected = stillSelected()) {
+            draftRule(selected);
+        }
+    });
     menu->popup(position);
 }
 
@@ -1362,6 +1738,7 @@ void Dashboard::refreshActivitySelection()
 {
     const auto* row = selectedActivity();
     editActivityNote_->setEnabled(row != nullptr);
+    findActivityRule_->setEnabled(row && currentRuleRow(*row) >= 0);
     if (!row || activityDetails_->isHidden()) {
         activityDetails_->clear();
         return;
@@ -1370,16 +1747,23 @@ void Dashboard::refreshActivitySelection()
     const auto reported = [](const std::string& value) {
         return value.empty() ? QString("Unavailable") : QString::fromStdString(value);
     };
+    const auto reportedNumber = [](std::uint32_t value) {
+        return value == 0 ? QString("Unavailable") : QString::number(value);
+    };
     const auto timestamp = observedAt(row->unixNano);
     const auto details = QStringList {
         QString("Observed at: %1").arg(timestamp.isEmpty() ? QString("Unavailable") : timestamp),
         QString("Executable: %1").arg(reported(row->executable)),
         QString("UID: %1").arg(displayUid(row->uid)),
+        QString("Process ID: %1").arg(reportedNumber(row->processId)),
+        QString("Source address: %1").arg(reported(row->sourceAddress)),
+        QString("Source port: %1").arg(reportedNumber(row->sourcePort)),
         QString("Destination host: %1").arg(reported(row->host)),
         QString("Destination address: %1").arg(reported(row->address)),
-        QString("Destination port: %1").arg(row->port == 0 ? QString("Unavailable") : QString::number(row->port)),
+        QString("Destination port: %1").arg(reportedNumber(row->port)),
         QString("Protocol: %1").arg(reported(row->protocol)),
         QString("Reported action: %1").arg(reported(row->action)),
+        QString("Reported rule: %1").arg(reported(row->ruleName)),
         QString("Local note: %1").arg(row->note.empty() ? QString("None") : QString::fromStdString(row->note)),
     }.join('\n');
     if (activityDetails_->toPlainText() != details) {
@@ -1431,6 +1815,87 @@ void Dashboard::editActivityNote(const SaveActivityNote& saveNote)
     dialog->open();
 }
 
+void Dashboard::draftRule(const ActivityRow* row)
+{
+    auto* dialog = new QDialog(this);
+    dialog->setObjectName("ruleDraftDialog");
+    dialog->setWindowTitle("Draft a rule");
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    auto* layout = new QVBoxLayout(dialog);
+    auto* description = new QLabel("Save a disabled rule to import and review in OpenSnitch.", dialog);
+    description->setWordWrap(true);
+    layout->addWidget(description);
+
+    auto* fields = new QFormLayout;
+    auto* executable = new QLineEdit(dialog);
+    executable->setObjectName("ruleDraftExecutable");
+    executable->setMaxLength(4097);
+    fields->addRow("&Executable path", executable);
+    auto* uid = new QLineEdit(dialog);
+    uid->setObjectName("ruleDraftUid");
+    uid->setMaxLength(11);
+    fields->addRow("User &ID", uid);
+    auto* protocol = new QComboBox(dialog);
+    protocol->setObjectName("ruleDraftProtocol");
+    protocol->addItems({"tcp", "udp"});
+    fields->addRow("&Protocol", protocol);
+    auto* address = new QLineEdit(dialog);
+    address->setObjectName("ruleDraftAddress");
+    address->setMaxLength(INET6_ADDRSTRLEN);
+    fields->addRow("Destination &address", address);
+    auto* port = new QLineEdit(dialog);
+    port->setObjectName("ruleDraftPort");
+    port->setMaxLength(11);
+    fields->addRow("Destination po&rt", port);
+    auto* action = new QComboBox(dialog);
+    action->setObjectName("ruleDraftAction");
+    action->addItem("Deny", false);
+    action->addItem("Allow", true);
+    fields->addRow("Rule ac&tion", action);
+    layout->addLayout(fields);
+    if (row) {
+        if (row->executable == row->executableKey) {
+            executable->setText(QString::fromStdString(row->executableKey));
+        }
+        if (row->uid != std::numeric_limits<std::uint32_t>::max()) {
+            uid->setText(QString::number(row->uid));
+        }
+        protocol->setCurrentIndex(protocol->findText(QString::fromStdString(row->protocol)));
+        address->setText(QString::fromStdString(row->address));
+        port->setText(QString::number(row->port));
+    }
+
+    auto* error = new QLabel(dialog);
+    error->setObjectName("ruleDraftError");
+    error->setTextFormat(Qt::PlainText);
+    error->setWordWrap(true);
+    layout->addWidget(error);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, dialog);
+    auto* save = buttons->addButton("Save draft...", QDialogButtonBox::ActionRole);
+    save->setObjectName("saveRuleDraft");
+    save->setAutoDefault(false);
+    buttons->button(QDialogButtonBox::Cancel)->setDefault(true);
+    layout->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+    connect(save, &QPushButton::clicked, dialog, [=, this] {
+        const auto result = makeRuleDraft({executable->text(), uid->text(), protocol->currentText(),
+                                           address->text(), port->text(), action->currentData().toBool()});
+        error->setText(result.error);
+        if (!result.error.isEmpty()) {
+            return;
+        }
+        auto* output = jsonExportDialog(dialog, "Save disabled OpenSnitch rule", result.fileName);
+        output->setObjectName("ruleDraftExportDialog");
+        connect(output, &QFileDialog::fileSelected, this, [this, json = result.json](const QString& path) {
+            saveExport(path, json, "Writing rule draft...", "Disabled rule draft saved");
+        });
+        output->open();
+    });
+    dialog->resize(480, dialog->sizeHint().height());
+    executable->setFocus();
+    dialog->open();
+}
+
 void Dashboard::exportActivity()
 {
     QJsonArray rows;
@@ -1438,37 +1903,35 @@ void Dashboard::exportActivity()
         rows.append(activityExportRow(activityRows_[index]));
     }
 
-    auto* dialog = new QFileDialog(this, QString("Export activity (%1)").arg(rows.size()),
-                                  QDir::homePath(), "JSON files (*.json)");
+    auto* dialog = jsonExportDialog(this, QString("Export activity (%1)").arg(rows.size()), "shoof-activity.json");
     dialog->setObjectName("activityExportDialog");
-    dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setWindowModality(Qt::WindowModal);
-    dialog->setAcceptMode(QFileDialog::AcceptSave);
-    dialog->setOption(QFileDialog::DontConfirmOverwrite);
-    dialog->setOption(QFileDialog::DontResolveSymlinks);
-    dialog->setDefaultSuffix("json");
-    dialog->selectFile("shoof-activity.json");
     connect(dialog, &QFileDialog::fileSelected, this,
             [this, json = QJsonDocument(rows).toJson()](const QString& path) {
-                saveActivityExport(path, json);
+                saveExport(path, json, "Exporting activity...", "Activity exported");
             });
     dialog->open();
 }
 
-void Dashboard::saveActivityExport(const QString& path, const QByteArray& json)
+void Dashboard::saveExport(const QString& path, const QByteArray& json, const QString& progress,
+                           const QString& success)
 {
+    if (exportWorker_) {
+        showNotice("Another export is in progress.");
+        return;
+    }
     exportActivity_->setEnabled(false);
-    statusBar()->showMessage("Exporting activity...");
+    statusBar()->showMessage(progress);
     auto result = std::make_shared<QString>();
     auto* worker = QThread::create([path, json, result] {
-        *result = writeActivityExport(path, json);
+        *result = writePrivateExport(path, json);
     });
     exportWorker_ = worker;
     worker->setParent(this);
-    connect(worker, &QThread::finished, this, [this, worker, result] {
+    connect(worker, &QThread::finished, this, [this, worker, result, success] {
         exportWorker_ = nullptr;
         exportActivity_->setEnabled(!visibleActivityRows_.empty());
-        statusBar()->showMessage(result->isEmpty() ? QString("Activity exported") : *result, 10000);
+        statusBar()->showMessage(result->isEmpty() ? success : *result, 10000);
         worker->deleteLater();
     });
     worker->start();

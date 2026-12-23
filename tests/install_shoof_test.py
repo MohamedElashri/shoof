@@ -2,6 +2,7 @@ import importlib.machinery
 import importlib.util
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -12,6 +13,13 @@ loader = importlib.machinery.SourceFileLoader("shoof_installer", str(source))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 installer = importlib.util.module_from_spec(spec)
 loader.exec_module(installer)
+
+verifier_loader = importlib.machinery.SourceFileLoader(
+    "shoof_daemon_verifier", str(source.with_name("shoof-verify-daemon"))
+)
+verifier_spec = importlib.util.spec_from_loader(verifier_loader.name, verifier_loader)
+verifier = importlib.util.module_from_spec(verifier_spec)
+verifier_loader.exec_module(verifier)
 
 
 class InstallerTest(unittest.TestCase):
@@ -48,6 +56,16 @@ class InstallerTest(unittest.TestCase):
                 installer.install(SimpleNamespace(pw_uid=self.uid), Path("candidate.deb"), {})
             run.assert_not_called()
 
+    def test_modified_unit_is_rejected_even_at_the_stock_path(self):
+        fragment = "/lib/systemd/system/opensnitch.service"
+        with (patch.object(installer, "query", side_effect=["installed 1.8.0-1", "123", fragment, ""]),
+              patch.object(installer.Path, "stat", return_value=SimpleNamespace(st_uid=0)),
+              patch.object(installer.Path, "read_bytes", return_value=b"/usr/bin/opensnitchd\0"),
+              patch.object(installer.os, "readlink", return_value="/usr/bin/opensnitchd"),
+              patch.object(installer, "read_regular", return_value=(b"[Service]\n", object()))):
+            with self.assertRaisesRegex(installer.InstallError, "does not match the upstream DEB"):
+                installer.stock_daemon(self.uid)
+
     def test_readiness_uses_exact_status(self):
         read_fd, write_fd = os.pipe()
         try:
@@ -69,16 +87,136 @@ class InstallerTest(unittest.TestCase):
                     installer.install_package(package)
                 run.assert_not_called()
 
+    def test_managed_upgrade_replaces_package_without_changing_connection(self):
+        config = self.changed, object()
+        receipt = installer.receipt_data(self.uid)
+        entry = installer.autostart_entry(self.uid)
+        package = Path("next.deb")
+        env = {"DISPLAY": ":1"}
+        account = SimpleNamespace(pw_uid=self.uid)
+        with (patch.object(installer, "read_regular", return_value=config),
+              patch.object(installer, "optional_file", side_effect=[receipt, entry, receipt, entry]),
+              patch.object(installer, "installed_shoof", return_value="installed 0.1.0~rc2"),
+              patch.object(installer, "stock_daemon", return_value="123") as daemon,
+              patch.object(installer, "check_runtime") as runtime,
+              patch.object(installer, "install_package") as install,
+              patch.object(installer, "publish_daemon_identity") as identity,
+              patch.object(installer, "install_start_verification") as start_verification,
+              patch.object(installer, "change_address") as route,
+              patch.object(installer, "write_file") as write,
+              patch.object(installer, "restore") as restore,
+              patch.object(installer.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as compare,
+              patch.object(installer.subprocess, "Popen") as launch,
+              patch("builtins.print") as out):
+            installer.install(account, package, env)
+            compare.assert_called_once_with(["/usr/bin/dpkg", "--compare-versions", "0.1.0~rc2",
+                                            "lt", installer.PACKAGE_VERSION], check=False)
+            runtime.assert_called_once_with(self.uid, env)
+            install.assert_called_once_with(package)
+            identity.assert_called_once_with(self.uid, "123")
+            start_verification.assert_called_once_with(self.uid)
+            self.assertEqual(daemon.call_count, 2)
+            for operation in (route, write, restore, launch):
+                operation.assert_not_called()
+            out.assert_any_call("If shoof is open, quit and reopen it.")
+
+    def test_same_version_and_newer_installations_do_not_reach_apt(self):
+        config = self.changed, object()
+        package = Path("candidate.deb")
+        for version in (installer.PACKAGE_VERSION, "5.0.0"):
+            with (self.subTest(version=version),
+                  patch.object(installer, "installed_shoof", return_value=f"installed {version}"),
+                  patch.object(installer.subprocess, "run", return_value=SimpleNamespace(returncode=1)) as compare,
+                  patch.object(installer, "install_package") as install,
+                  patch.object(installer, "stock_daemon", return_value="123") as daemon,
+                  patch.object(installer, "check_runtime"),
+                  patch.object(installer, "publish_daemon_identity") as identity,
+                  patch.object(installer, "install_start_verification") as start_verification,
+                  patch("builtins.print") as out):
+                if version == installer.PACKAGE_VERSION:
+                    installer.upgrade(self.uid, package, {}, config)
+                    compare.assert_not_called()
+                    daemon.assert_called_once()
+                    identity.assert_called_once_with(self.uid, "123")
+                    start_verification.assert_called_once_with(self.uid)
+                    out.assert_called_once_with("OpenSnitch is already set up for shoof.")
+                else:
+                    with self.assertRaisesRegex(installer.InstallError, "only upgrades"):
+                        installer.upgrade(self.uid, package, {}, config)
+                    compare.assert_called_once()
+                    daemon.assert_not_called()
+                    identity.assert_not_called()
+                    start_verification.assert_not_called()
+                install.assert_not_called()
+
+    def test_failed_upgrade_keeps_managed_setup_in_place(self):
+        config = self.changed, object()
+        with (patch.object(installer, "installed_shoof", return_value="installed 0.1.0~rc2"),
+              patch.object(installer.subprocess, "run", return_value=SimpleNamespace(returncode=0)),
+              patch.object(installer, "check_runtime"),
+              patch.object(installer, "stock_daemon", return_value="123"),
+              patch.object(installer, "install_package", side_effect=subprocess.CalledProcessError(100, "apt-get")),
+              patch.object(installer, "restore") as restore,
+              patch.object(installer, "change_address") as change):
+            with self.assertRaisesRegex(installer.InstallError, "managed connection was left in place"):
+                installer.upgrade(self.uid, Path("candidate.deb"), {}, config)
+            restore.assert_not_called()
+            change.assert_not_called()
+
+    def test_upgrade_does_not_confirm_changed_daemon_or_setup(self):
+        config = self.changed, object()
+        cases = [
+            (["123", "456"], config, [], "service changed"),
+            (["123", "123"], (self.stock, object()), [], "connection changed"),
+            (["123", "123"], config, [b"another receipt"], "connection changed"),
+            (["123", "123"], config, [installer.receipt_data(self.uid), b"another launcher"], "connection changed"),
+        ]
+        for pids, current, files, error in cases:
+            with (self.subTest(pids=pids, files=files, current=current),
+                  patch.object(installer, "installed_shoof", return_value="installed 0.1.0~rc2"),
+                  patch.object(installer.subprocess, "run", return_value=SimpleNamespace(returncode=0)),
+                  patch.object(installer, "check_runtime"),
+                  patch.object(installer, "stock_daemon", side_effect=pids),
+                  patch.object(installer, "install_package"),
+                  patch.object(installer, "read_regular", return_value=current),
+                  patch.object(installer, "optional_file", side_effect=files),
+                  patch.object(installer, "restore") as restore,
+                  patch("builtins.print") as out):
+                with self.assertRaisesRegex(installer.InstallError, error):
+                    installer.upgrade(self.uid, Path("candidate.deb"), {}, config)
+                out.assert_not_called()
+                restore.assert_not_called()
+
     def test_restore_changes_routing_even_when_autostart_was_edited(self):
         config = self.changed, object()
         receipt = installer.receipt_data(self.uid)
         with (patch.object(installer, "optional_file", side_effect=[receipt, b"admin-edited launcher"]),
               patch.object(installer, "read_regular", return_value=config),
+              patch.object(installer, "clear_daemon_identity") as clear_identity,
+              patch.object(installer, "remove_start_verification") as remove_start_verification,
               patch.object(installer, "check_stock_socket"),
               patch.object(installer, "change_address") as change):
             with self.assertRaisesRegex(installer.InstallError, "stock address is restored"):
                 installer.restore(self.uid)
             change.assert_called_once_with(config, self.address, installer.STOCK_ADDRESS)
+            clear_identity.assert_called_once_with(self.uid)
+            remove_start_verification.assert_called_once_with(self.uid)
+
+    def test_verifier_reads_the_start_ticks_after_the_process_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            proc = Path(directory)
+            (proc / "stat").write_bytes(b"123 (daemon (test)) S " + b"0 " * 18 + b"5678 0\n")
+            self.assertEqual(verifier.start_ticks(proc), 5678)
+            (proc / "stat").write_bytes(b"123 (daemon (test)) S 0\n")
+            with self.assertRaisesRegex(ValueError, "Could not verify when OpenSnitch started"):
+                verifier.start_ticks(proc)
+
+    def test_restart_verification_uses_the_stock_main_pid_and_keeps_exec_start(self):
+        self.assertEqual(installer.start_verifier(self.uid),
+                         b"[Service]\nExecStartPost=-/usr/libexec/shoof-verify-daemon ${MAINPID} 1000\n")
+        with patch.object(installer.subprocess, "run") as run:
+            installer.publish_daemon_identity(self.uid, "123")
+            run.assert_called_once_with(["/usr/libexec/shoof-verify-daemon", "123", "1000"], check=True, timeout=10)
 
 
 if __name__ == "__main__":

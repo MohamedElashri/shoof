@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+class ActivityTrend;
 class QAction;
 class QByteArray;
 class QCheckBox;
@@ -27,6 +28,7 @@ class QTabWidget;
 class QTableWidget;
 class QTableWidgetItem;
 class QThread;
+class QTimer;
 
 class Dashboard final : public QMainWindow {
 public:
@@ -55,8 +57,11 @@ protected:
 private:
     void refreshApplications();
     void refreshDestinations();
+    void refreshReportedHosts();
     void refreshActivity();
     void refreshActivitySelection();
+    int currentRuleRow(const ActivityRow& activity) const;
+    void showActivityRule();
     void refreshRuleFilter();
     void refreshRuleDetails();
     void setListSources(const std::vector<RuleRow>& rules, bool truncated);
@@ -69,11 +74,13 @@ private:
     const ActivityRow* selectedActivity() const;
     void showActivityScopeMenu(const QPoint& position);
     void editActivityNote(const SaveActivityNote& saveNote);
+    void draftRule(const ActivityRow* row = nullptr);
     void exportActivity();
-    void saveActivityExport(const QString& path, const QByteArray& json);
+    void saveExport(const QString& path, const QByteArray& json, const QString& progress, const QString& success);
     void showApplicationActivity(int row);
     void showDestinationActivity(int row);
     void showScopedActivity();
+    void clearActivityInterval();
     void clearApplicationScope();
     void clearDestinationScope();
     void refreshSystemFirewallFilter();
@@ -93,8 +100,11 @@ private:
     std::vector<ActivityRow> activityRows_;
     std::vector<std::size_t> visibleActivityRows_;
     std::vector<DestinationKey> visibleDestinations_;
+    std::set<std::string> reportedHosts_;
     std::optional<ApplicationKey> scopedApplication_;
     std::optional<DestinationKey> scopedDestination_;
+    std::optional<std::pair<std::int64_t, std::int64_t>> activityInterval_;
+    std::map<std::string, int> ruleRowsByName_;
     std::map<RuleListSource, std::set<std::uint64_t>> listSourceRules_;
     std::optional<RuleListSource> scopedListSource_;
     bool listSourcesLimited_ = false;
@@ -120,10 +130,15 @@ private:
     QLineEdit* noteFilter_;
     QCheckBox* notesOnly_;
     QComboBox* actionFilter_;
+    QComboBox* timeFilter_;
+    QComboBox* hostFilter_;
+    QTimer* activityTimeRefresh_;
+    ActivityTrend* activityTrend_;
     QTableWidget* activity_;
     QPlainTextEdit* activityDetails_;
     QLabel* activityResults_;
     QPushButton* clearActivity_;
+    QPushButton* findActivityRule_;
     QPushButton* editActivityNote_;
     QPushButton* exportActivity_;
     QWidget* rulesPage_;

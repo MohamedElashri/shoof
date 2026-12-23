@@ -13,7 +13,8 @@
 #include <vector>
 
 enum class Decision { Allow, Deny };
-enum class Duration { Once, Permanent };
+enum class Duration { Once, FiveMinutes, OneHour, UntilRestart, Permanent };
+enum class RuleScope { ExactConnection, ReportedHost, AnyDestination };
 
 struct Prompt {
     uint64_t id;
@@ -23,6 +24,7 @@ struct Prompt {
     uint32_t port;
     uint32_t uid;
     std::chrono::system_clock::time_point deadline;
+    std::string host = {};
 };
 
 class UiService final : public protocol::UI::Service {
@@ -33,7 +35,8 @@ public:
     };
     using RuleRequests = std::vector<RuleRequest>;
 
-    explicit UiService(RuleRequests& ruleRequests);
+    explicit UiService(RuleRequests& ruleRequests, bool verifiedVersion = false,
+                       bool waitForStartupVersion = false);
 
     struct State {
         bool subscribed = false;
@@ -48,11 +51,13 @@ public:
         std::shared_ptr<const DaemonSettings> settings;
         std::shared_ptr<const SystemFirewallSnapshot> systemFirewall;
         std::optional<DaemonCounters> counters;
-        bool handshakeComplete = false;
+        bool waitingForVersion = false;
     };
 
     State state();
-    void decide(uint64_t id, Decision decision, Duration duration);
+    void acceptVerifiedVersion();
+    void decide(uint64_t id, Decision decision, Duration duration,
+                RuleScope scope = RuleScope::ExactConnection);
     void clearActivity();
     void stop();
 
@@ -73,17 +78,20 @@ private:
     struct Selection {
         Decision decision;
         Duration duration;
+        RuleScope scope;
     };
 
     std::mutex mutex_;
     std::condition_variable changed_;
     RuleRequests& ruleRequests_;
+    const bool waitForStartupVersion_;
     std::vector<std::uint64_t> reportedRequestIds_;
     bool subscribed_ = false;
     bool firewallRunning_ = false;
     bool streamStarted_ = false;
     bool streamReady_ = false;
     bool stopping_ = false;
+    bool startupWaiter_ = false;
     std::optional<bool> compatible_;
     std::optional<Prompt> prompt_;
     std::optional<Selection> decision_;

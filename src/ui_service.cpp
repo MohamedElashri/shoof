@@ -1,4 +1,5 @@
 #include "ui_service.h"
+#include "daemon_version.h"
 
 #include <QDateTime>
 #include <QJsonDocument>
@@ -22,10 +23,10 @@ using grpc::Status;
 using grpc::StatusCode;
 using namespace std::chrono_literals;
 
-constexpr char supportedDaemon[] = "1.8.0";
 constexpr size_t executablePathLimit = 4096;
 constexpr size_t alertLimit = 64;
 constexpr int ruleLimit = 1000;
+constexpr size_t ruleNameLimit = 512;
 constexpr size_t ruleRequestLimit = 64;
 constexpr std::string_view confirmedRuleState = "Enabled | Confirmed in inventory";
 constexpr int operatorScanLimit = 64;
@@ -40,6 +41,18 @@ std::atomic<uint64_t> nextPromptId {1};
 std::atomic<uint64_t> nextActivityId {1};
 std::atomic<uint64_t> nextRuleId {1};
 std::atomic<uint64_t> nextAlertId {1};
+
+const char* ruleDuration(Duration duration)
+{
+    switch (duration) {
+    case Duration::Once: return "once";
+    case Duration::FiveMinutes: return "5m";
+    case Duration::OneHour: return "1h";
+    case Duration::UntilRestart: return "until restart";
+    case Duration::Permanent: return "always";
+    }
+    return nullptr;
+}
 
 QJsonValue setting(const QJsonObject& configuration, QLatin1StringView key)
 {
@@ -122,6 +135,49 @@ std::string displayText(std::string_view input, size_t limit = 512)
         display += QStringLiteral("...");
     }
     return display.toStdString();
+}
+
+std::string attributableRuleName(const std::string& name)
+{
+    if (name.empty() || name.size() > ruleNameLimit) {
+        return {};
+    }
+    return displayText(name, ruleNameLimit) == name ? name : std::string();
+}
+
+bool validReportedHost(std::string_view host)
+{
+    if (host.size() > 253 || host.empty() || host.back() == '.') {
+        return false;
+    }
+    const auto letter = [](char character) {
+        return (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z');
+    };
+    const auto alphanumeric = [&](char character) {
+        return letter(character) || (character >= '0' && character <= '9');
+    };
+    while (true) {
+        const auto dot = host.find('.');
+        const auto label = host.substr(0, dot);
+        if (label.empty() || label.size() > 63 || !alphanumeric(label.front()) || !alphanumeric(label.back()) ||
+            !std::ranges::all_of(label, [&](char character) { return alphanumeric(character) || character == '-'; })) {
+            return false;
+        }
+        if (dot == std::string_view::npos) {
+            return std::ranges::any_of(label, letter);
+        }
+        host.remove_prefix(dot + 1);
+    }
+}
+
+bool validRuleScope(const Prompt& prompt, Duration duration, RuleScope scope)
+{
+    switch (scope) {
+    case RuleScope::ExactConnection: return true;
+    case RuleScope::ReportedHost: return duration != Duration::Once && !prompt.host.empty();
+    case RuleScope::AnyDestination: return duration != Duration::Once;
+    }
+    return false;
 }
 
 bool isListPredicate(const protocol::Operator& predicate)
@@ -268,9 +324,10 @@ RuleRow describeRule(const protocol::Rule& rule, std::string state, bool request
     if (report.omitted) {
         report.details += omittedConditions;
     }
-    return {displayText(rule.name()), displayText(rule.action(), 32), displayText(rule.duration(), 32),
+    return {displayText(rule.name(), ruleNameLimit), displayText(rule.action(), 32), displayText(rule.duration(), 32),
             std::move(report.summary), std::move(state), nextRuleId++, report.usesList, std::move(report.details),
-            std::move(report.listSources), report.listSourcesLimited};
+            std::move(report.listSources), report.listSourcesLimited,
+            requested ? std::string() : attributableRuleName(rule.name())};
 }
 
 SystemFirewallRuleRow describeSystemFirewallRule(const protocol::FwRule& rule)
@@ -331,13 +388,13 @@ SystemFirewallSnapshot describeSystemFirewall(const protocol::SysFirewall& firew
     return snapshot;
 }
 
-void addPredicate(protocol::Operator* list, const char* operand, const std::string& value)
+void addPredicate(protocol::Operator* list, const char* operand, const std::string& value, bool sensitive = true)
 {
     auto* match = list->add_list();
     match->set_type("simple");
     match->set_operand(operand);
     match->set_data(value);
-    match->set_sensitive(true);
+    match->set_sensitive(sensitive);
 }
 
 std::string describeAlert(const protocol::Alert& alert)
@@ -358,21 +415,23 @@ std::string describeAlert(const protocol::Alert& alert)
     return alert.has_fwrule() ? "System firewall rule" : "Daemon alert";
 }
 
+bool isIpAddress(const std::string& address)
+{
+    if (address.size() >= INET6_ADDRSTRLEN || address.find('\0') != std::string::npos) {
+        return false;
+    }
+    in_addr ipv4 {};
+    in6_addr ipv6 {};
+    return inet_pton(AF_INET, address.c_str(), &ipv4) == 1 || inet_pton(AF_INET6, address.c_str(), &ipv6) == 1;
+}
+
 bool validRequest(const protocol::Connection& connection)
 {
     const auto& path = connection.process_path();
-    if (path.empty() || path.front() != '/' || path.size() > executablePathLimit ||
-        !std::ranges::all_of(path, [](unsigned char ch) { return ch >= 32 && ch <= 126; }) ||
-        (connection.protocol() != "tcp" && connection.protocol() != "udp") ||
-        connection.dst_port() == 0 || connection.dst_port() > 65535 ||
-        connection.process_id() == 0 || connection.dst_ip().find('\0') != std::string::npos) {
-        return false;
-    }
-
-    in_addr ipv4 {};
-    in6_addr ipv6 {};
-    return inet_pton(AF_INET, connection.dst_ip().c_str(), &ipv4) == 1 ||
-           inet_pton(AF_INET6, connection.dst_ip().c_str(), &ipv6) == 1;
+    return path.starts_with('/') && path.size() <= executablePathLimit && isPrintableAscii(path) &&
+           (connection.protocol() == "tcp" || connection.protocol() == "udp") &&
+           connection.dst_port() != 0 && connection.dst_port() <= 65535 &&
+           connection.process_id() != 0 && isIpAddress(connection.dst_ip());
 }
 
 bool matchesRequestedRule(const protocol::Rule& reported, const protocol::Rule& requested)
@@ -385,7 +444,9 @@ bool matchesRequestedRule(const protocol::Rule& reported, const protocol::Rule& 
 
 } // namespace
 
-UiService::UiService(RuleRequests& ruleRequests) : ruleRequests_(ruleRequests)
+UiService::UiService(RuleRequests& ruleRequests, bool verifiedVersion, bool waitForStartupVersion)
+    : ruleRequests_(ruleRequests), waitForStartupVersion_(waitForStartupVersion),
+      compatible_(verifiedVersion ? std::optional<bool>(true) : std::nullopt)
 {
 }
 
@@ -444,7 +505,7 @@ grpc::Status UiService::Subscribe(grpc::ServerContext* context, const protocol::
     systemFirewall_ = std::move(systemFirewall);
     rules_ = std::move(rules);
     // The daemon may not send Ping while idle. OpenSnitch applies a policy override only
-    // when reply.config parses as JSON. Decisions stay disabled until a matching Ping.
+    // when reply.config parses as JSON.
     reply->set_id(request->id());
     return Status::OK;
 }
@@ -468,13 +529,14 @@ grpc::Status UiService::Ping(grpc::ServerContext*, const protocol::PingRequest* 
             counters_ = DaemonCounters {
                 stats.connections(), stats.accepted(), stats.dropped(), stats.ignored(),
                 stats.dns_responses(), stats.rule_hits(), stats.rule_misses(), std::chrono::steady_clock::now(),
+                stats.rules(), stats.uptime(),
             };
         }
         confirmReportedRequests();
         activityGeneration = activityGeneration_;
     }
+    changed_.notify_all();
     if (!compatible) {
-        changed_.notify_all();
         return {StatusCode::FAILED_PRECONDITION, "Expected OpenSnitch 1.8.0"};
     }
 
@@ -489,11 +551,16 @@ grpc::Status UiService::Ping(grpc::ServerContext*, const protocol::PingRequest* 
             // Group by the exact path even when presentation escapes or shortens it.
             const bool attributed = path.starts_with('/') && path.size() <= executablePathLimit &&
                                     path.find('\0') == std::string::npos;
+            const auto pid = connection.process_id();
             activity->push_back({nextActivityId++, event.unixnano(),
                                  displayText(path, executablePathLimit),
                                  displayText(connection.dst_ip(), 64), displayText(connection.dst_host(), 255),
                                  displayText(connection.protocol(), 16), displayText(event.rule().action(), 32),
-                                 connection.dst_port(), connection.user_id(), attributed ? path : std::string()});
+                                 connection.dst_port(), connection.user_id(), attributed ? path : std::string(), {},
+                                 attributableRuleName(event.rule().name()),
+                                 isIpAddress(connection.src_ip()) ? connection.src_ip() : std::string(),
+                                 connection.src_port() <= 65535 ? connection.src_port() : 0,
+                                 pid != std::numeric_limits<uint32_t>::max() ? pid : 0});
         }
     }
     reply->set_id(request->id());
@@ -546,6 +613,7 @@ grpc::Status UiService::Notifications(
         streamReady_ = true;
         confirmReportedRequests();
     }
+    changed_.notify_all();
     protocol::NotificationReply unexpected;
     const bool received = stream->Read(&unexpected);
     {
@@ -568,7 +636,16 @@ grpc::Status UiService::AskRule(grpc::ServerContext* context, const protocol::Co
     if (!validRequest(*request)) {
         return {StatusCode::INVALID_ARGUMENT, "Unsupported connection details"};
     }
+    const auto host = validReportedHost(request->dst_host()) ? request->dst_host() : std::string();
     std::unique_lock lock(mutex_);
+    if (waitForStartupVersion_ && !ready() && !startupWaiter_ && compatible_ != false && !stopping_) {
+        startupWaiter_ = true;
+        const auto limit = std::min(context->deadline(), std::chrono::system_clock::now() + 3s);
+        changed_.wait_until(lock, limit, [&] {
+            return ready() || compatible_ == false || stopping_ || context->IsCancelled();
+        });
+        startupWaiter_ = false;
+    }
     if (!ready() || !firewallRunning_) {
         return {StatusCode::FAILED_PRECONDITION, "Daemon session is not ready"};
     }
@@ -576,7 +653,7 @@ grpc::Status UiService::AskRule(grpc::ServerContext* context, const protocol::Co
         return {StatusCode::RESOURCE_EXHAUSTED, "A connection decision is pending"};
     }
     prompt_ = Prompt {nextPromptId++, request->process_path(), request->protocol(),
-                      request->dst_ip(), request->dst_port(), request->user_id(), context->deadline()};
+                      request->dst_ip(), request->dst_port(), request->user_id(), context->deadline(), host};
 
     const auto live = [&] {
         return ready() && !context->IsCancelled() &&
@@ -585,29 +662,43 @@ grpc::Status UiService::AskRule(grpc::ServerContext* context, const protocol::Co
     while (!decision_ && live()) {
         changed_.wait_for(lock, 25ms);
     }
-    const auto decision = live() ? decision_ : std::nullopt;
     prompt_.reset();
+    if (!live() || !decision_) {
+        decision_.reset();
+        return {StatusCode::CANCELLED, "Connection request is no longer active"};
+    }
+    const auto decision = *decision_;
     decision_.reset();
     lock.unlock();
 
-    if (!decision) {
-        return {StatusCode::CANCELLED, "Connection request is no longer active"};
-    }
     reply->set_created(QDateTime::currentSecsSinceEpoch());
     reply->set_name("shoof-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
     reply->set_enabled(true);
-    reply->set_action(decision->decision == Decision::Allow ? "allow" : "deny");
+    reply->set_action(decision.decision == Decision::Allow ? "allow" : "deny");
+    reply->set_duration(ruleDuration(decision.duration));
     auto* match = reply->mutable_operator_();
-    if (decision->duration == Duration::Permanent) {
-        reply->set_duration("always");
+    if (decision.duration != Duration::Once) {
         match->set_type("list");
         match->set_operand("list");
         addPredicate(match, "process.path", request->process_path());
         addPredicate(match, "user.id", std::to_string(request->user_id()));
         addPredicate(match, "protocol", request->protocol());
-        addPredicate(match, "dest.ip", request->dst_ip());
-        addPredicate(match, "dest.port", std::to_string(request->dst_port()));
+        switch (decision.scope) {
+        case RuleScope::ExactConnection:
+            addPredicate(match, "dest.ip", request->dst_ip());
+            addPredicate(match, "dest.port", std::to_string(request->dst_port()));
+            break;
+        case RuleScope::ReportedHost:
+            addPredicate(match, "dest.host", host, false);
+            addPredicate(match, "dest.port", std::to_string(request->dst_port()));
+            break;
+        case RuleScope::AnyDestination:
+            break;
+        }
 
+        if (decision.duration != Duration::Permanent) {
+            return Status::OK;
+        }
         auto row = describeRule(*reply, "Requested; awaiting daemon report", true);
         std::lock_guard update(mutex_);
         auto rules = std::make_shared<std::vector<RuleRow>>(*rules_);
@@ -627,7 +718,6 @@ grpc::Status UiService::AskRule(grpc::ServerContext* context, const protocol::Co
         rules->insert(rules->begin(), std::move(row));
         rules_ = std::move(rules);
     } else {
-        reply->set_duration("once");
         match->set_type("simple");
         match->set_operand("process.path");
         match->set_data(request->process_path());
@@ -687,15 +777,26 @@ UiService::State UiService::state()
             decision_ ? std::nullopt : prompt_, live ? activity_ : nullptr,
             compatible_ == true ? alerts_ : nullptr, live ? rules_ : nullptr, rulesTruncated_,
             live ? settings_ : nullptr, live ? systemFirewall_ : nullptr, live ? counters_ : std::nullopt,
-            subscribed_ && streamReady_ && compatible_ != false && !stopping_};
+            subscribed_ && streamReady_ && !compatible_.has_value() && !stopping_};
 }
 
-void UiService::decide(uint64_t id, Decision decision, Duration duration)
+void UiService::acceptVerifiedVersion()
 {
     std::lock_guard lock(mutex_);
-    if (ready() && prompt_ && prompt_->id == id && !decision_ &&
-        (duration == Duration::Once || prompt_->uid != std::numeric_limits<uint32_t>::max())) {
-        decision_ = Selection {decision, duration};
+    if (!compatible_.has_value() && !stopping_) {
+        compatible_ = true;
+        confirmReportedRequests();
+        changed_.notify_all();
+    }
+}
+
+void UiService::decide(uint64_t id, Decision decision, Duration duration, RuleScope scope)
+{
+    std::lock_guard lock(mutex_);
+    if (ready() && prompt_ && prompt_->id == id && !decision_ && ruleDuration(duration) &&
+        (duration == Duration::Once || prompt_->uid != std::numeric_limits<uint32_t>::max()) &&
+        validRuleScope(*prompt_, duration, scope)) {
+        decision_ = Selection {decision, duration, scope};
         changed_.notify_one();
     }
 }

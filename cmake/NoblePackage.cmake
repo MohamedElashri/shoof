@@ -22,7 +22,7 @@ set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
 # The Wayland plug-in is loaded dynamically, and an extracted SDK has no dpkg ownership data for gRPC.
 # SQLite's open flags and database settings require a newer version than its linked symbols.
 set(CPACK_DEBIAN_PACKAGE_DEPENDS
-    "qt6-wayland, libgrpc++1.51t64 (>= 1.51.1), libgrpc29t64 (>= 1.51.1), libsqlite3-0 (>= 3.31.0)")
+    "qt6-wayland, libgrpc++1.51t64 (>= 1.51.1), libgrpc29t64 (>= 1.51.1), libsqlite3-0 (>= 3.31.0), python3 (>= 3.11)")
 # Installing the frontend alone must not pull in or start the firewall daemon.
 set(CPACK_DEBIAN_PACKAGE_SUGGESTS "opensnitch (= 1.8.0-1)")
 include(CPack)

@@ -1,0 +1,98 @@
+#!/usr/bin/python3 -I
+"""Verify a running stock OpenSnitch process for the desktop frontend."""
+
+import hashlib
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import time
+import uuid
+
+
+IDENTITY = Path("/run/shoof-daemon-identity")
+DAEMON = "/usr/bin/opensnitchd"
+# Stock upstream releases for amd64 Debian and x86_64 Fedora.
+STOCK_EXECUTABLES = {
+    16493848: "a32e0301f2db6d864b4bdd70707c090caf3a0a36b2b80096106629a3aac775ba",
+    18467008: "8669e280de9135a921a7ffe48ec4b47ec15d2d1a947046cd4de9b23f8efaf6e3",
+}
+
+
+def start_ticks(proc):
+    _, separator, fields = (proc / "stat").read_bytes().rpartition(b") ")
+    fields = fields.split()
+    if not separator or len(fields) < 20 or not fields[19].isdigit() or int(fields[19]) == 0:
+        raise ValueError("Could not verify when OpenSnitch started.")
+    return int(fields[19])
+
+
+def verify_process(proc):
+    started = start_ticks(proc)
+    executable = proc / "exe"
+    until = time.monotonic() + 2
+    while os.readlink(executable) != DAEMON:
+        if time.monotonic() >= until:
+            raise ValueError("The OpenSnitch service did not start its stock executable.")
+        time.sleep(0.05)
+
+    with executable.open("rb") as binary:
+        info = os.fstat(binary.fileno())
+        digest = STOCK_EXECUTABLES.get(info.st_size)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022 or not digest
+                or hashlib.file_digest(binary, "sha256").hexdigest() != digest):
+            raise ValueError("The running OpenSnitch executable does not match a stock 1.8.0 package.")
+    current = executable.stat()
+    if ((current.st_dev, current.st_ino, current.st_ctime_ns) != (info.st_dev, info.st_ino, info.st_ctime_ns)
+            or start_ticks(proc) != started or proc.stat().st_uid != 0):
+        raise ValueError("The OpenSnitch process changed while verifying its executable.")
+    return started
+
+
+def publish(uid, pid, started):
+    directory = IDENTITY.parent.lstat()
+    if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != 0 or directory.st_mode & 0o022:
+        raise ValueError("Could not trust the OpenSnitch identity directory.")
+    boot = uuid.UUID(Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip())
+    prefix = f"1.8.0 {uid} ".encode("ascii")
+    content = prefix + f"{pid} {started} {boot}\n".encode("ascii")
+    try:
+        fd = os.open(IDENTITY, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        pass
+    else:
+        with os.fdopen(fd, "rb") as file:
+            info = os.fstat(file.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                    or stat.S_IMODE(info.st_mode) != 0o644 or info.st_size > 128
+                    or not file.read(129).startswith(prefix)):
+                raise ValueError("The existing OpenSnitch identity file needs review.")
+
+    with tempfile.NamedTemporaryFile(dir=IDENTITY.parent, delete=False) as file:
+        temp = Path(file.name)
+        try:
+            os.fchmod(file.fileno(), 0o644)
+            file.write(content)
+            file.flush()
+            os.fsync(file.fileno())
+            os.replace(temp, IDENTITY)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def main():
+    if os.geteuid() != 0 or len(sys.argv) != 3:
+        raise ValueError("Expected root and a daemon PID and desktop UID.")
+    pid, uid = (int(value) for value in sys.argv[1:])
+    if not (1 < pid <= 2147483647 and 0 < uid < 4294967295):
+        raise ValueError("Invalid daemon PID or desktop UID.")
+    publish(uid, pid, verify_process(Path("/proc") / str(pid)))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError) as error:
+        print(f"shoof daemon verification: {error}", file=sys.stderr)
+        sys.exit(1)

@@ -18,6 +18,7 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSplitter>
@@ -71,9 +72,11 @@ void exercise(Dashboard& dashboard, const int& clearRequests)
     auto* noteFilter = dashboard.findChild<QLineEdit*>("activityNoteFilter");
     auto* notesOnly = dashboard.findChild<QCheckBox*>("activityNotesOnly");
     auto* actionFilter = dashboard.findChild<QComboBox*>("activityActionFilter");
+    auto* timeFilter = dashboard.findChild<QComboBox*>("activityTimeFilter");
+    auto* hostFilter = dashboard.findChild<QComboBox*>("activityHostFilter");
     auto* results = dashboard.findChild<QLabel*>("activityResults");
     require(tabs && applicationFilter && executableFilter && destinationFilter && noteFilter && notesOnly &&
-                actionFilter && results,
+                actionFilter && timeFilter && hostFilter && results,
             "Expected application and activity controls");
 
     const auto table = [&](const QString& name) -> QTableWidget& {
@@ -116,6 +119,10 @@ void exercise(Dashboard& dashboard, const int& clearRequests)
          443, 1000, ""},
     };
     observations[1].note = "Local investigation note";
+    observations[1].ruleName = "Sensitive rule name";
+    observations[1].sourceAddress = "192.0.2.50";
+    observations[1].sourcePort = 12345;
+    observations[1].processId = 9876;
     observations[2].note = "Local investigation follow-up";
     dashboard.setActivity(observations);
     require(applications.rowCount() == 4 && activity.rowCount() == 6,
@@ -162,6 +169,8 @@ void exercise(Dashboard& dashboard, const int& clearRequests)
     destinationFilter->setText("unrelated destination");
     noteFilter->setText("unrelated note");
     notesOnly->setChecked(true);
+    timeFilter->setCurrentText("Last hour");
+    hostFilter->setCurrentText("helper.example");
     require(activity.rowCount() == 0, "Expected the existing activity filters to be active");
     require(!exportActivity.isEnabled(), "A filter with no matches can be exported");
 
@@ -172,7 +181,8 @@ void exercise(Dashboard& dashboard, const int& clearRequests)
     viewActivity.click();
     require(tabs->currentIndex() == tabIndex(*tabs, "&Activity"), "Drill-down did not open Activity");
     require(executableFilter->text().isEmpty() && destinationFilter->text().isEmpty() &&
-                noteFilter->text().isEmpty() && !notesOnly->isChecked() && actionFilter->currentText() == "All actions",
+                noteFilter->text().isEmpty() && !notesOnly->isChecked() && actionFilter->currentText() == "All actions" &&
+                timeFilter->currentText() == "All time" && hostFilter->currentText() == "All hosts",
             "Drill-down retained an old activity filter");
     require(activity.rowCount() == 2 && cell(activity, 0, 4) == "1000" && cell(activity, 1, 4) == "1000",
             "Drill-down matched a different UID, a display collision or a path prefix");
@@ -440,6 +450,7 @@ void exerciseActivityScopeMenu(Dashboard& dashboard)
     auto* page = tabs->currentWidget();
     auto* activity = page->findChild<QTableWidget*>();
     auto* textFilter = page->findChild<QLineEdit*>("activityDestinationFilter");
+    auto* hostFilter = page->findChild<QComboBox*>("activityHostFilter");
     QLineEdit* applicationScope = nullptr;
     QLineEdit* destinationScope = nullptr;
     for (auto* field : page->findChildren<QLineEdit*>()) {
@@ -449,7 +460,8 @@ void exerciseActivityScopeMenu(Dashboard& dashboard)
             destinationScope = field;
         }
     }
-    require(activity && textFilter && applicationScope && destinationScope, "Expected Activity and scope controls");
+    require(activity && textFilter && hostFilter && applicationScope && destinationScope,
+            "Expected Activity and scope controls");
     const std::vector<ActivityRow> observations {
         {71, 1'000'000'000, "/app", "192.0.2.1", "target.example", "tcp", "allow", 443, 1000, "/app"},
         {72, 2'000'000'000, "/app", "192.0.2.1", "", "tcp", "allow", 8443, 1000, "/app"},
@@ -468,7 +480,7 @@ void exerciseActivityScopeMenu(Dashboard& dashboard)
     const auto openMenu = [&](int row, QContextMenuEvent::Reason reason) {
         const auto position = activity->visualItemRect(activity->item(row, 2)).center();
         auto* menu = requestMenu(reason, position);
-        require(menu && menu->isVisible() && menu->actions().size() == 2, "Expected a row scoping menu");
+        require(menu && menu->isVisible() && menu->actions().size() == 5, "Expected the activity row menu");
         return menu;
     };
     const auto choose = [](QMenu* menu, const QString& text) {
@@ -487,6 +499,19 @@ void exerciseActivityScopeMenu(Dashboard& dashboard)
     activity->setCurrentCell(2, 0);
     auto* menu = openMenu(0, QContextMenuEvent::Mouse);
     require(activity->currentRow() == 0, "The row menu targeted the previous selection");
+    choose(menu, "Draft rule for this connection...");
+    auto* draft = dashboard.findChild<QDialog*>("ruleDraftDialog");
+    require(draft && draft->isVisible(), "The row menu did not open the draft editor");
+    const auto prefilled = [&](const char* name) {
+        const auto* field = draft->findChild<QLineEdit*>(name);
+        require(field != nullptr, "The draft editor was missing a field");
+        return field->text();
+    };
+    require(prefilled("ruleDraftExecutable") == "/app" && prefilled("ruleDraftUid") == "1000" &&
+                prefilled("ruleDraftAddress") == "192.0.2.1" && prefilled("ruleDraftPort") == "443",
+            "The draft editor used another observation's executable or destination");
+    draft->reject();
+    menu = openMenu(0, QContextMenuEvent::Mouse);
     textFilter->setText("target.example");
     choose(menu, "Filter by this application");
     require(textFilter->text().isEmpty() && applicationScope->isVisible() && applicationScope->text() == "/app (UID 1000)" &&
@@ -499,17 +524,203 @@ void exerciseActivityScopeMenu(Dashboard& dashboard)
                 !applicationScope->isVisible() && activity->rowCount() == 2 && cell(*activity, 1, 4) == "1001",
             "The destination row menu kept the application scope or matched a different endpoint");
 
+    menu = openMenu(0, QContextMenuEvent::Keyboard);
+    choose(menu, "Filter by this reported host");
+    require(hostFilter->currentText() == "target.example" && destinationScope->isVisible() &&
+                activity->rowCount() == 1,
+            "The reported-host row menu did not intersect with the selected endpoint");
+    hostFilter->setCurrentText("All hosts");
+    menu = openMenu(1, QContextMenuEvent::Mouse);
+    require(!menu->actions().at(2)->isEnabled(), "An observation without a reported host offered a host filter");
+    menu->hide();
+
     menu = openMenu(0, QContextMenuEvent::Mouse);
     dashboard.setActivity({});
     dashboard.setActivity({observations.back()});
     choose(menu, "Filter by this destination");
     require(!destinationScope->isVisible() && activity->rowCount() == 1,
             "A stale row menu scoped a new activity snapshot");
+    dashboard.setActivity(observations);
+    menu = openMenu(0, QContextMenuEvent::Mouse);
+    dashboard.setActivity({observations.back()});
+    choose(menu, "Draft rule for this connection...");
+    require(!dashboard.findChild<QDialog*>("ruleDraftDialog"), "A stale row menu drafted a rule for another row");
     menu = openMenu(0, QContextMenuEvent::Mouse);
     require(!menu->actions().at(0)->isEnabled() && !menu->actions().at(1)->isEnabled(),
             "The row menu offered scopes without a reported application or numeric destination");
     menu->hide();
     dashboard.setActivity({});
+}
+
+void exerciseRuleDraft(Dashboard& dashboard)
+{
+    auto* tabs = dashboard.findChild<QTabWidget*>();
+    auto* open = dashboard.findChild<QPushButton*>("draftRule");
+    require(tabs && open, "Expected a rule drafting action");
+    tabs->setCurrentIndex(tabIndex(*tabs, "&Rules"));
+    dashboard.setRules({});
+    open->click();
+    auto* editor = dashboard.findChild<QDialog*>("ruleDraftDialog");
+    require(editor && editor->isVisible(), "Could not draft a rule without a daemon report");
+    auto* saveDraft = editor->findChild<QPushButton*>("saveRuleDraft");
+    auto* error = editor->findChild<QLabel*>("ruleDraftError");
+    require(saveDraft && error, "Expected draft validation controls");
+    saveDraft->click();
+    require(!error->text().isEmpty() && !editor->findChild<QFileDialog*>(),
+            "Invalid conditions opened the export dialog");
+
+    const auto fill = [&](const char* name, const QString& value) {
+        auto* field = editor->findChild<QLineEdit*>(name);
+        require(field != nullptr, "Expected a rule draft field");
+        field->setText(value);
+    };
+    fill("ruleDraftExecutable", "/opt/synthetic-app");
+    fill("ruleDraftUid", "1000");
+    fill("ruleDraftAddress", "192.0.2.4");
+    fill("ruleDraftPort", "443");
+    saveDraft->click();
+    auto* chooser = editor->findChild<QFileDialog*>("ruleDraftExportDialog");
+    require(error->text().isEmpty() && chooser && chooser->isVisible(),
+            "Valid conditions did not open the rule export dialog");
+
+    const QTemporaryDir directory;
+    require(directory.isValid(), "Could not create a rule export test directory");
+    QFile exported(directory.filePath("draft.json"));
+    chooser->setDirectory(directory.path());
+    chooser->selectFile("draft.json");
+    require(!exported.exists(), "A draft was written before accepting the export");
+    auto* actions = chooser->findChild<QDialogButtonBox*>();
+    auto* confirm = actions ? actions->button(QDialogButtonBox::Save) : nullptr;
+    require(confirm && confirm->isEnabled(), "Expected an export save action");
+    confirm->click();
+    QElapsedTimer timeout;
+    timeout.start();
+    while (dashboard.statusBar()->currentMessage() == "Writing rule draft..." && timeout.elapsed() < 3000) {
+        QCoreApplication::processEvents();
+        QThread::msleep(1);
+    }
+    require(dashboard.statusBar()->currentMessage() == "Disabled rule draft saved" &&
+                exported.open(QIODevice::ReadOnly),
+            "The confirmed rule draft export did not complete");
+    const auto rule = QJsonDocument::fromJson(exported.readAll()).object();
+    const auto conditions = rule.value("operator").toObject().value("list").toArray();
+    require(rule.value("enabled") == QJsonValue(false) && rule.value("action") == "deny" &&
+                conditions.size() == 5 && conditions.first().toObject().value("data") == "/opt/synthetic-app",
+            "The exported draft was enabled or used different conditions");
+    editor->reject();
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+}
+
+void exerciseActivityTimeAndHost(Dashboard& dashboard)
+{
+    auto* tabs = dashboard.findChild<QTabWidget*>();
+    require(tabs != nullptr, "Expected dashboard tabs");
+    tabs->setCurrentIndex(tabIndex(*tabs, "&Activity"));
+    auto* page = tabs->currentWidget();
+    auto* activity = page->findChild<QTableWidget*>();
+    auto* time = page->findChild<QComboBox*>("activityTimeFilter");
+    auto* host = page->findChild<QComboBox*>("activityHostFilter");
+    auto* action = page->findChild<QComboBox*>("activityActionFilter");
+    auto* trend = page->findChild<QWidget*>("activityTrend");
+    require(activity && time && host && action && trend && trend->isHidden() &&
+                time->currentText() == "All time" && !host->isEnabled(),
+            "Expected an unrestricted time range and no hosts without observations");
+
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    const auto timestamp = [&](std::chrono::seconds offset) {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(now + offset).count();
+    };
+    const std::vector<ActivityRow> observations {
+        {71, timestamp(std::chrono::minutes(-1)), "/apps/client", "192.0.2.1", "example.test", "tcp", "deny",
+         443, 1000, "/apps/client"},
+        {72, timestamp(std::chrono::minutes(-10)), "/apps/client", "192.0.2.2", "example.test", "udp", "allow",
+         443, 1000, "/apps/client"},
+        {73, timestamp(std::chrono::hours(-2)), "/apps/client", "192.0.2.3", "api.example.test", "tcp", "allow",
+         443, 1000, "/apps/client"},
+        {74, timestamp(std::chrono::hours(-25)), "/apps/client", "192.0.2.4", "example.test", "tcp", "allow",
+         443, 1000, "/apps/client"},
+        {75, 0, "/apps/client", "192.0.2.5", "", "tcp", "allow", 443, 1000, "/apps/client"},
+        {76, timestamp(std::chrono::hours(1)), "/apps/client", "192.0.2.6", "example.test", "tcp", "allow",
+         443, 1000, "/apps/client"},
+        {77, timestamp(std::chrono::minutes(-2)), "/apps/client", "192.0.2.7", "Example.test", "tcp", "allow",
+         443, 1000, "/apps/client"},
+        {78, timestamp(std::chrono::minutes(-2)), "/apps/client", "192.0.2.8", "example.test...", "tcp", "allow",
+         443, 1000, "/apps/client"},
+        {79, timestamp(std::chrono::minutes(-2)), "/apps/client", "192.0.2.9", "example\\u000a.test", "tcp", "allow",
+         443, 1000, "/apps/client"},
+    };
+    dashboard.setActivity(observations);
+    require(activity->rowCount() == 9 && host->isEnabled() && host->count() == 4,
+            "All time hid observations or the picker offered ambiguous hostnames");
+    require(trend->isVisible() && trend->accessibleDescription().startsWith("Showing 7 observations"),
+            "The trend did not exclude unknown and future timestamps");
+    host->setCurrentText("example.test");
+    require(activity->rowCount() == 4 && cell(*activity, 1, 2).contains("192.0.2.2"),
+            "Exact host selection merged a case variant or a subdomain or omitted a distinct endpoint");
+
+    const auto sendChartMouse = [&](QEvent::Type type, int x) {
+        const QPoint local(x, trend->height() / 2);
+        const auto button = type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton;
+        const auto buttons = type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton;
+        QMouseEvent event(type, local, trend->mapToGlobal(local), button, buttons, Qt::NoModifier);
+        QCoreApplication::sendEvent(trend, &event);
+    };
+    const int right = trend->width() - 1;
+    const int recent = right * 9 / 10;
+    sendChartMouse(QEvent::MouseButtonPress, recent);
+    sendChartMouse(QEvent::MouseButtonRelease, recent + 1);
+    require(time->currentText() == "All time", "A tiny chart drag set an interval");
+    sendChartMouse(QEvent::MouseButtonPress, right);
+    sendChartMouse(QEvent::MouseMove, recent);
+    auto later = observations.front();
+    later.id = 80;
+    later.unixNano += 1;
+    auto earlier = observations.front();
+    earlier.id = 81;
+    earlier.unixNano = timestamp(std::chrono::hours(-100));
+    auto between = observations.front();
+    between.id = 82;
+    between.unixNano = timestamp(std::chrono::hours(-5));
+    auto refreshed = observations;
+    refreshed.insert(refreshed.end(), {later, earlier, between});
+    const auto dragDescription = trend->accessibleDescription();
+    dashboard.setActivity(refreshed);
+    require(trend->accessibleDescription() == dragDescription, "The chart changed its time scale during a drag");
+    sendChartMouse(QEvent::MouseButtonRelease, recent);
+    require(time->currentText() == "Selected interval" && time->toolTip().contains(" to ") &&
+                host->currentText() == "example.test" && activity->rowCount() == 2 &&
+                cell(*activity, 1, 2).contains("192.0.2.2"),
+            "Chart selection lost the host filter or used refreshed or rounded time bounds");
+    time->setCurrentText("All time");
+    require(time->findText("Selected interval") == -1 && time->toolTip().isEmpty() &&
+                host->currentText() == "example.test" && activity->rowCount() == 7,
+            "All time retained a fixed interval or cleared the selected host");
+    dashboard.setActivity(observations);
+
+    activity->setCurrentCell(0, 0);
+    time->setCurrentText("Last 5 minutes");
+    require(activity->rowCount() == 1 && activity->item(0, 0)->isSelected(),
+            "The time range escaped the host filter or dropped a still-visible selection");
+    require(trend->accessibleDescription().startsWith("Showing 1 observation with"),
+            "The trend ignored the current host and time filters");
+    time->setCurrentText("Last hour");
+    require(activity->rowCount() == 2, "The one-hour range included an old or future timestamp");
+    action->setCurrentText("Allowed");
+    require(activity->rowCount() == 1 && cell(*activity, 0, 2).contains("192.0.2.2"),
+            "The host and time range did not intersect with the reported action");
+    action->setCurrentText("All actions");
+    host->setCurrentText("All hosts");
+    time->setCurrentText("Last 24 hours");
+    require(activity->rowCount() == 6, "A relative range included an unavailable, old or future timestamp");
+    host->setCurrentText("example.test");
+    dashboard.setActivity({observations[2], observations[1]});
+    require(host->currentText() == "example.test" && activity->rowCount() == 1,
+            "Refreshing available hosts lost a still-valid exact selection");
+    dashboard.setActivity({});
+    require(!host->isEnabled() && host->currentText() == "All hosts" && activity->rowCount() == 0 &&
+                trend->isHidden() && trend->accessibleDescription().isEmpty(),
+            "Clearing activity left a hostname filter, stale observations or a trend");
+    time->setCurrentText("All time");
 }
 
 void exerciseSummarySorting(Dashboard& dashboard)
@@ -646,27 +857,31 @@ void exerciseDaemonCounters(Dashboard& dashboard)
                value("daemonConnections") == "Unavailable" && value("daemonAccepted") == "Unavailable" &&
                value("daemonDropped") == "Unavailable" && value("daemonIgnored") == "Unavailable" &&
                value("daemonDnsResponses") == "Unavailable" && value("daemonRuleHits") == "Unavailable" &&
-               value("daemonRuleMisses") == "Unavailable";
+               value("daemonRuleMisses") == "Unavailable" && value("daemonRuleCount") == "Unavailable" &&
+               value("daemonUptimeSeconds") == "Unavailable";
     };
     require(waiting(), "Counters appeared before a verified report");
 
     const auto received = std::chrono::steady_clock::time_point(100s);
-    const DaemonCounters report {std::numeric_limits<std::uint64_t>::max(), 42, 0, 3, 7, 18, 5, received};
+    const DaemonCounters report {std::numeric_limits<std::uint64_t>::max(), 42, 0, 3, 7, 18, 5, received, 26, 3600};
     dashboard.setDaemonCounters(report, received + 1s);
     require(value("daemonConnections") == "18446744073709551615" && value("daemonAccepted") == "42" &&
                 value("daemonDropped") == "0" && value("daemonIgnored") == "3" &&
                 value("daemonDnsResponses") == "7" && value("daemonRuleHits") == "18" &&
-                value("daemonRuleMisses") == "5" &&
+                value("daemonRuleMisses") == "5" && value("daemonRuleCount") == "26" &&
+                value("daemonUptimeSeconds") == "3600" &&
                 value("daemonCounterStatus") == "OpenSnitch report received 1 s ago.",
             "The display changed a reported counter, lost a zero, or showed an incorrect age");
 
     dashboard.setDaemonCounters(report, received + 6s);
     require(value("daemonCounterStatus") == "OpenSnitch report received 6 s ago." &&
-                value("daemonAccepted") == "42", "An idle report did not keep its value and show its age");
+                value("daemonAccepted") == "42" && value("daemonUptimeSeconds") == "3600",
+            "An idle report did not keep its reported values and show its age");
 
     const DaemonCounters reset {1, 0, 1, 0, 0, 0, 1, received + 7s};
     dashboard.setDaemonCounters(reset, reset.receivedAt);
     require(value("daemonConnections") == "1" && value("daemonAccepted") == "0" &&
+                value("daemonRuleCount") == "0" && value("daemonUptimeSeconds") == "0" &&
                 value("daemonCounterStatus") == "OpenSnitch report received 0 s ago.",
             "A new report did not replace previous counts and age");
     dashboard.setDaemonCounters(std::nullopt, reset.receivedAt);
@@ -867,15 +1082,20 @@ void exerciseActivityDetails(Dashboard& dashboard)
     const std::string path = "/opt/" + std::string(512, 'x') + "/client\\u000a<displayed>";
     ActivityRow first {71, 1'776'000'000'001'234'567, path, "2001:db8::1", "<client>.example", "tcp", "allow",
                        443, 1000, "/internal/raw-executable", "<b>Local note</b>"};
+    first.ruleName = "<fixture>";
+    first.sourceAddress = "2001:db8::2";
+    first.sourcePort = 12345;
+    first.processId = 9876;
     const ActivityRow second {72, 0, "", "", "", "", "deny", 0, std::numeric_limits<std::uint32_t>::max(), ""};
     dashboard.setActivity({first, second});
     toggle->click();
     require(pane->isVisible() && pane->toPlainText().isEmpty(), "Details showed an unselected observation");
     activity->setCurrentCell(0, 0);
-    const auto expected = QString("Observed at: %1\nExecutable: %2\nUID: 1000\n"
+    const auto expected = QString("Observed at: %1\nExecutable: %2\nUID: 1000\nProcess ID: 9876\n"
+                                  "Source address: 2001:db8::2\nSource port: 12345\n"
                                   "Destination host: <client>.example\nDestination address: 2001:db8::1\n"
                                   "Destination port: 443\nProtocol: tcp\nReported action: allow\n"
-                                  "Local note: <b>Local note</b>")
+                                  "Reported rule: <fixture>\nLocal note: <b>Local note</b>")
                               .arg(cell(*activity, 0, 0), QString::fromStdString(path));
     require(pane->toPlainText() == expected, "Details omitted fields, used the raw key or interpreted markup");
 
@@ -891,9 +1111,10 @@ void exerciseActivityDetails(Dashboard& dashboard)
             "Details retained a filtered-out observation or selected its replacement");
     activity->setCurrentCell(0, 0);
     require(pane->toPlainText() == "Observed at: Unavailable\nExecutable: Unavailable\nUID: Unknown\n"
+                                 "Process ID: Unavailable\nSource address: Unavailable\nSource port: Unavailable\n"
                                  "Destination host: Unavailable\nDestination address: Unavailable\n"
                                  "Destination port: Unavailable\nProtocol: Unavailable\nReported action: deny\n"
-                                 "Local note: None",
+                                 "Reported rule: Unavailable\nLocal note: None",
             "Details did not mark missing observation fields");
     toggle->click();
     require(pane->isHidden() && pane->toPlainText().isEmpty(), "Hiding Details retained the displayed fields");
@@ -1054,6 +1275,75 @@ void exerciseListSources(Dashboard& dashboard)
     dashboard.setRules({});
 }
 
+void exerciseReportedRuleNavigation(Dashboard& dashboard)
+{
+    auto* tabs = dashboard.findChild<QTabWidget*>();
+    require(tabs != nullptr, "Expected dashboard tabs");
+    const auto activityIndex = tabIndex(*tabs, "&Activity");
+    const auto rulesIndex = tabIndex(*tabs, "&Rules");
+    const auto sourcesIndex = tabIndex(*tabs, "List so&urces");
+    auto* activity = tabs->widget(activityIndex)->findChild<QTableWidget*>();
+    auto* find = tabs->widget(activityIndex)->findChild<QPushButton*>("findActivityRule");
+    auto* rules = tabs->widget(rulesIndex)->findChild<QTableWidget*>();
+    auto* details = tabs->widget(rulesIndex)->findChild<QPlainTextEdit*>();
+    auto* search = tabs->widget(rulesIndex)->findChild<QLineEdit*>("ruleSearch");
+    auto* lists = tabs->widget(rulesIndex)->findChild<QCheckBox*>();
+    auto* sources = tabs->widget(sourcesIndex)->findChild<QTableWidget*>();
+    auto* view = tabs->widget(sourcesIndex)->findChild<QPushButton*>();
+    require(activity && find && rules && details && search && lists && sources && view,
+            "Expected controls for opening a reported rule");
+
+    ActivityRow first {71, 1'000'000'000, "/apps/client", "192.0.2.1", "example.test", "tcp", "deny",
+                       443, 1000, "/apps/client"};
+    first.ruleName = "Example rule";
+    const ActivityRow second {72, 2'000'000'000, "/apps/client", "192.0.2.2", "", "tcp", "deny",
+                              443, 1000, "/apps/client"};
+    const RuleRow matching {"Example rule", "allow", "always", "", "Enabled", 51, false,
+                            "Current rule conditions", {}, false, first.ruleName};
+    const RuleRow caseVariant {"EXAMPLE RULE", "deny", "always", "", "Enabled", 52, false,
+                               "Case variant conditions", {}, false, "EXAMPLE RULE"};
+    const RuleRow unrelated {"Example rule extended", "deny", "always", "", "Enabled", 53, true,
+                             "List rule conditions", {{"/lists/deny", "lists.ips"}}, false, "Example rule extended"};
+    const RuleRow pending {"Example rule", "deny", "always", "", "Requested", 55};
+    auto duplicate = matching;
+    duplicate.id = 54;
+    duplicate.details = "Duplicate name conditions";
+
+    dashboard.setActivity({first, second});
+    tabs->setCurrentIndex(activityIndex);
+    activity->setCurrentCell(0, 0);
+    require(!find->isEnabled(), "An observation without a current reported rule offered a jump");
+    dashboard.setRules({pending, caseVariant, unrelated});
+    require(!find->isEnabled(), "A local request, case variant or name prefix matched a reported rule");
+    dashboard.setRules({matching, unrelated, duplicate});
+    require(!find->isEnabled(), "An ambiguous rule name offered a jump");
+    dashboard.setRules({matching, unrelated}, true);
+    require(!find->isEnabled(), "A truncated inventory offered a jump with unproven name uniqueness");
+
+    dashboard.setRules({pending, unrelated, matching, caseVariant});
+    require(find->isEnabled(), "A sole reported rule did not become available after inventory refreshed");
+    tabs->setCurrentIndex(sourcesIndex);
+    sources->setCurrentCell(0, 0);
+    view->click();
+    search->setText("unrelated query");
+    lists->setChecked(true);
+    require(rules->isRowHidden(2), "Expected the selected list source and filters to hide the reported rule");
+    tabs->setCurrentIndex(activityIndex);
+    find->click();
+    require(tabs->currentIndex() == rulesIndex && rules->item(2, 0)->isSelected() &&
+                details->toPlainText() == "Current rule conditions" && search->text().isEmpty() &&
+                !lists->isChecked() && !rules->isRowHidden(0) && !rules->isRowHidden(3),
+            "Finding the reported rule selected the wrong row or left conflicting rules filters active");
+
+    tabs->setCurrentIndex(activityIndex);
+    activity->setCurrentCell(1, 0);
+    require(!find->isEnabled(), "Selecting an observation without a name left the previous rule link enabled");
+    activity->setCurrentCell(0, 0);
+    dashboard.setRules({});
+    require(!find->isEnabled(), "Clearing the rule inventory left a stale activity link");
+    dashboard.setActivity({});
+}
+
 void exerciseAlertFilters(Dashboard& dashboard)
 {
     auto* tabs = dashboard.findChild<QTabWidget*>();
@@ -1130,6 +1420,7 @@ int main(int argc, char* argv[])
         exercise(dashboard, clearRequests);
         exerciseDestinations(dashboard);
         exerciseActivityScopeMenu(dashboard);
+        exerciseActivityTimeAndHost(dashboard);
         exerciseSummarySorting(dashboard);
         exerciseHistoryOption(dashboard, historyRequests);
         exerciseDaemonSettings(dashboard);
@@ -1139,6 +1430,8 @@ int main(int argc, char* argv[])
         exerciseActivityDetails(dashboard);
         exerciseRuleSearch(dashboard);
         exerciseListSources(dashboard);
+        exerciseReportedRuleNavigation(dashboard);
+        exerciseRuleDraft(dashboard);
         exerciseAlertFilters(dashboard);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

@@ -18,6 +18,14 @@ private:
     int fd_;
 };
 
+struct DaemonPeer {
+    FileDescriptor socket;
+    pid_t pid = 0;
+    bool versionVerified = false;
+};
+
+bool daemonVersionIsVerified(pid_t pid);
+
 class LocalSocket {
 public:
     explicit LocalSocket(const std::filesystem::path& runtimeDirectory);
@@ -26,7 +34,7 @@ public:
     LocalSocket& operator=(const LocalSocket&) = delete;
 
     int fd() const;
-    FileDescriptor acceptDaemon() const;
+    DaemonPeer acceptDaemon() const;
 
 private:
     void removeOwnedSocket() const;

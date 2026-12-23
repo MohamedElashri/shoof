@@ -5,6 +5,24 @@ on:
   push:
     branches: ['**']
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Stable release tag
+        required: true
+        type: string
+      build_run:
+        description: Successful tag build run ID
+        required: true
+        type: string
+      checksums_sha256:
+        description: SHA256 of the verified SHA256SUMS file
+        required: true
+        type: string
+      notes:
+        description: Public release notes
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -16,7 +34,7 @@ defaults:
 jobs:
   version:
     name: Validate release version
-    if: ${{ !github.event.deleted && (github.event_name != 'push' || github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch) }}
+    if: ${{ github.event_name != 'workflow_dispatch' && !github.event.deleted && (github.event_name != 'push' || github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch) }}
     runs-on: ubuntu-24.04
     permissions: {}
     outputs:
@@ -135,7 +153,9 @@ jobs:
         run: |
           commit=$(git rev-parse HEAD)
           printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
-          for file in LICENSE third_party/opensnitch/ui.proto third_party/opensnitch/README.md packaging/install-shoof; do
+          for file in LICENSE third_party/opensnitch/ui.proto third_party/opensnitch/README.md \
+            packaging/install-shoof packaging/install_shoof_fedora.py packaging/generate_install_shoof_fedora.py \
+            packaging/shoof-verify-daemon; do
             git cat-file -e "$commit:$file"
           done
           prefix="shoof-${RELEASE_TAG#v}"
@@ -174,7 +194,7 @@ jobs:
             docker.io/library/fedora@sha256:b189269dfee735c54ebcd3b4e43ff2dc0d4a4b07855468970217c9df57968eb0 bash -euo pipefail <<'FEDORA'
           dnf -y install --setopt=install_weak_deps=False \
             gcc-c++ cmake ninja-build rpm-build qt6-qtbase-devel grpc-devel protobuf-devel \
-            sqlite-devel desktop-file-utils util-linux
+            sqlite-devel desktop-file-utils python3 util-linux
           build_home=$(mktemp -d)
           chown "$BUILD_UID:$BUILD_GID" "$build_home"
           exec setpriv --reuid "$BUILD_UID" --regid "$BUILD_GID" --clear-groups \
@@ -188,6 +208,7 @@ jobs:
             -DSHOOF_FEDORA_RPM=ON "${options[@]}"
           cmake --build build/rpm --parallel 2
           ctest --test-dir build/rpm --output-on-failure
+          python3 -B tests/install_shoof_fedora_test.py
           desktop-file-validate data/shoof.desktop
           cpack --config build/rpm/CPackConfig.cmake -B packages
           shopt -s nullglob
@@ -197,13 +218,16 @@ jobs:
           if [[ -n "$PACKAGE_VERSION" ]]; then
             test "$(rpm -qp --qf '%{VERSION}' "${packages[0]}")" = "$PACKAGE_VERSION"
           fi
+          python3 -B packaging/generate_install_shoof_fedora.py "${packages[0]}" --expected-version "$PACKAGE_VERSION"
           BUILD
           FEDORA
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fedora-44-x86_64-attempt-${{ github.run_attempt }}
-          path: packages/*.rpm
+          path: |
+            packages/*.rpm
+            packages/install-shoof-fedora
           if-no-files-found: error
 
   release:
@@ -240,12 +264,17 @@ jobs:
           test "${#rpms[@]}" -eq 1
           deb="shoof_${PACKAGE_VERSION}_amd64.deb"
           source="shoof-${RELEASE_TAG#v}-source.tar.gz"
-          [[ -f "$deb" && -f "$source" && -f install-shoof ]]
+          rpm="shoof-${PACKAGE_VERSION}-1.fc44.x86_64.rpm"
+          [[ -f "$deb" && -f "$rpm" && -f "$source" && -f install-shoof && -f install-shoof-fedora ]]
           read -r digest _ < <(sha256sum -- "$deb")
           grep -Fxq -- "PACKAGE_VERSION = \"$PACKAGE_VERSION\"" install-shoof
           grep -Fxq -- "PACKAGE_SHA256 = \"$digest\"" install-shoof
-          chmod 0755 install-shoof
-          sha256sum -- "$deb" "${rpms[0]}" "$source" install-shoof > SHA256SUMS
+          read -r digest _ < <(sha256sum -- "$rpm")
+          grep -Fxq -- "PACKAGE_FORMAT = \"rpm\"" install-shoof-fedora
+          grep -Fxq -- "PACKAGE_VERSION = \"$PACKAGE_VERSION\"" install-shoof-fedora
+          grep -Fxq -- "PACKAGE_SHA256 = \"$digest\"" install-shoof-fedora
+          chmod 0755 install-shoof install-shoof-fedora
+          sha256sum -- "$deb" "$rpm" "$source" install-shoof install-shoof-fedora > SHA256SUMS
       - name: Upload to the release draft
         working-directory: release
         env:
@@ -310,3 +339,56 @@ jobs:
           verify_assets "$remote_assets"
           test "${#pending[@]}" -eq 0
           echo 'Verified all assets in the release draft.'
+
+  publish:
+    name: Publish verified stable release
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'MohamedElashri/shoof' && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    concurrency:
+      group: release-refs/tags/${{ inputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - name: Confirm the build and publish its verified assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          BUILD_RUN: ${{ inputs.build_run }}
+          CHECKSUMS_SHA256: ${{ inputs.checksums_sha256 }}
+          RELEASE_NOTES: ${{ inputs.notes }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$ ]]
+          [[ "$BUILD_RUN" =~ ^[1-9][0-9]*$ && "$CHECKSUMS_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          refs=$(git ls-remote --exit-code "https://github.com/$GH_REPO.git" \
+            "refs/tags/$RELEASE_TAG" "refs/tags/$RELEASE_TAG^{}")
+          commit=$(awk '$2 ~ /\^\{\}$/ { peeled=$1 } !first { first=$1 } END { print peeled ? peeled : first }' <<< "$refs")
+          gh api "repos/$GH_REPO/actions/runs/$BUILD_RUN" | jq -e --arg commit "$commit" \
+            '.event == "push" and .conclusion == "success" and .head_sha == $commit and
+             .path == ".github/workflows/release.yml"' >/dev/null
+
+          draft=$(gh release view "$RELEASE_TAG" --json databaseId,isDraft,isPrerelease,body)
+          marker="<!-- shoof release workflow $BUILD_RUN -->"
+          release_id=$(jq -er --arg marker "$marker" \
+            'select(.isDraft and (.isPrerelease == false) and (.body | contains($marker))) | .databaseId | numbers' <<< "$draft")
+          stage=$(mktemp -d)
+          cd "$stage"
+          gh release download "$RELEASE_TAG" --pattern SHA256SUMS
+          printf '%s  SHA256SUMS\n' "$CHECKSUMS_SHA256" | sha256sum --check
+          version=${RELEASE_TAG#v}
+          expected=("shoof_${version}_amd64.deb" "shoof-${version}-1.fc44.x86_64.rpm"
+            "shoof-${version}-source.tar.gz" install-shoof install-shoof-fedora)
+          diff -u <(printf '%s\n' "${expected[@]}" | sort) <(awk '{print $2}' SHA256SUMS | sort)
+          assets=$(gh api --paginate "repos/$GH_REPO/releases/$release_id/assets" | jq -s 'add')
+          [[ $(jq 'length' <<< "$assets") -eq ${#expected[@]}+1 ]]
+          while read -r digest file; do
+            jq -e --arg file "$file" --arg digest "sha256:$digest" \
+              '[.[] | select(.name == $file and .state == "uploaded" and .digest == $digest)] | length == 1' \
+              <<< "$assets" >/dev/null
+          done < <(cat SHA256SUMS; sha256sum SHA256SUMS)
+
+          printf '%s\n' "$RELEASE_NOTES" > "$stage/notes.md"
+          gh release edit "$RELEASE_TAG" --draft=false --latest --notes-file "$stage/notes.md"

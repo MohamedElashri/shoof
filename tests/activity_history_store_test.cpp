@@ -299,6 +299,10 @@ void exerciseNotes(const QTemporaryDir& workspace)
                 sqliteInteger(reader, "SELECT unix_nano FROM activity WHERE position=1") == 1,
             "A failed migration changed the V1 schema or stored rows");
 
+    rows[0].ruleName = "live rule";
+    rows[0].sourceAddress = "192.0.2.4";
+    rows[0].sourcePort = 12234;
+    rows[0].processId = 9876;
     requireSuccess(store.save(rows));
     require(sqliteInteger(reader, "PRAGMA user_version") == 2 &&
                 sqliteInteger(reader, "SELECT count(*) FROM pragma_table_info('activity')") == 11,
@@ -307,6 +311,9 @@ void exerciseNotes(const QTemporaryDir& workspace)
     require(rows.size() == 2 && rows[0].note == "First saved note" && rows[1].note.empty() &&
                 rows[1].unixNano == 1 && rows[1].executableKey == observation(1).executableKey,
             "Restore lost notes or associated existing data after migration");
+    require(rows[0].ruleName.empty() && rows[0].sourceAddress.empty() &&
+                rows[0].sourcePort == 0 && rows[0].processId == 0,
+            "Live rule or process metadata was stored");
 
     std::string fullNote;
     for (int unit = 0; unit < activityNoteLimit; unit += 2) {

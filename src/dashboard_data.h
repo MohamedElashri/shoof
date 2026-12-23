@@ -21,6 +21,10 @@ struct ActivityRow {
     std::uint32_t uid;
     std::string executableKey;
     std::string note = {};
+    std::string ruleName = {};
+    std::string sourceAddress = {};
+    std::uint32_t sourcePort = 0;
+    std::uint32_t processId = 0;
 };
 
 struct AlertRow {
@@ -46,6 +50,7 @@ struct RuleRow {
     std::string details = {};
     std::vector<RuleListSource> listSources = {};
     bool listSourcesLimited = false;
+    std::string lookupName = {};
 };
 
 struct DaemonSettings {
@@ -64,6 +69,8 @@ struct DaemonCounters {
     std::uint64_t ruleHits = 0;
     std::uint64_t ruleMisses = 0;
     std::chrono::steady_clock::time_point receivedAt;
+    std::uint64_t ruleCount = 0;
+    std::uint64_t uptimeSeconds = 0;
 };
 
 struct SystemFirewallRuleRow {

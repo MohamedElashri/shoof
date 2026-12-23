@@ -23,6 +23,6 @@ set(CPACK_RPM_PACKAGE_RELEASE_DIST ON)
 set(CPACK_RPM_PACKAGE_RELOCATABLE OFF)
 # Fedora 44's Qt Widgets provider also ships the Wayland and XCB platform plugins.
 set(CPACK_RPM_PACKAGE_AUTOREQPROV "yes")
-set(CPACK_RPM_EXCLUDE_FROM_AUTO_FILELIST_ADDITION "/usr/share/applications" "/usr/share/licenses")
+set(CPACK_RPM_EXCLUDE_FROM_AUTO_FILELIST_ADDITION "/usr/libexec" "/usr/share/applications" "/usr/share/licenses")
 set(CPACK_RPM_USER_FILELIST "%license /usr/share/licenses/shoof/LICENSE")
 include(CPack)

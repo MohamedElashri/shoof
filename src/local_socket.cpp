@@ -1,9 +1,16 @@
 #include "local_socket.h"
+#include "daemon_version.h"
 
+#include <array>
 #include <cerrno>
+#include <charconv>
+#include <cstdint>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <fcntl.h>
@@ -16,6 +23,68 @@
 namespace {
 
 constexpr char socketName[] = "osui.sock";
+constexpr char daemonIdentityName[] = "shoof-daemon-identity";
+
+std::string readProcFile(const std::string& path)
+{
+    std::ifstream file(path);
+    std::array<char, 4096> buffer {};
+    file.read(buffer.data(), buffer.size());
+    if (!file.eof() || file.bad()) {
+        return {};
+    }
+    return std::string(buffer.data(), file.gcount());
+}
+
+std::string processStartTime(pid_t pid)
+{
+    const auto stat = readProcFile("/proc/" + std::to_string(pid) + "/stat");
+    // The executable name may contain spaces and closing parentheses.
+    const auto end = stat.rfind(") ");
+    if (end == std::string::npos) {
+        return {};
+    }
+    std::istringstream fields(stat.substr(end + 2));
+    std::string start;
+    for (int field = 3; field <= 22; ++field) {
+        if (!(fields >> start)) {
+            return {};
+        }
+    }
+    std::uint64_t ticks = 0;
+    const auto parsed = std::from_chars(start.data(), start.data() + start.size(), ticks);
+    return parsed.ec == std::errc {} && parsed.ptr == start.data() + start.size() && ticks != 0
+        ? std::to_string(ticks) : std::string();
+}
+
+bool matchesInstalledDaemon(pid_t pid)
+{
+    FileDescriptor directory(open("/run", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    struct stat status {};
+    if (!directory || fstat(directory.get(), &status) != 0 || status.st_uid != 0 || (status.st_mode & 0022)) {
+        return false;
+    }
+    FileDescriptor proof(openat(directory.get(), daemonIdentityName,
+                                O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+    std::array<char, 129> buffer {};
+    if (!proof || fstat(proof.get(), &status) != 0 || !S_ISREG(status.st_mode) || status.st_uid != 0 ||
+        (status.st_mode & 0022) || status.st_nlink != 1 || status.st_size <= 0 ||
+        status.st_size >= static_cast<off_t>(buffer.size())) {
+        return false;
+    }
+    const auto size = read(proof.get(), buffer.data(), buffer.size());
+    if (size != status.st_size) {
+        return false;
+    }
+    const auto start = processStartTime(pid);
+    const auto bootId = readProcFile("/proc/sys/kernel/random/boot_id");
+    if (start.empty() || bootId.size() != 37 || bootId.back() != '\n') {
+        return false;
+    }
+    const auto expected = std::string(supportedDaemon) + " " + std::to_string(geteuid()) + " " +
+        std::to_string(pid) + " " + start + " " + bootId;
+    return std::string_view(buffer.data(), size) == expected;
+}
 
 [[noreturn]] void fail(const char* operation)
 {
@@ -149,18 +218,23 @@ void LocalSocket::removeOwnedSocket() const
 
 int LocalSocket::fd() const { return listener_.get(); }
 
-FileDescriptor LocalSocket::acceptDaemon() const
+bool daemonVersionIsVerified(pid_t pid)
+{
+    return pid > 0 && matchesInstalledDaemon(pid);
+}
+
+DaemonPeer LocalSocket::acceptDaemon() const
 {
     FileDescriptor peer(accept4(listener_.get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC));
     if (!peer) {
-        return peer;
+        return {std::move(peer)};
     }
 
     ucred credentials {};
     socklen_t size = sizeof(credentials);
     if (getsockopt(peer.get(), SOL_SOCKET, SO_PEERCRED, &credentials, &size) == -1 ||
-        size != sizeof(credentials) || credentials.uid != 0) {
-        return FileDescriptor();
+        size != sizeof(credentials) || credentials.uid != 0 || credentials.pid <= 0) {
+        return {FileDescriptor()};
     }
-    return peer;
+    return {std::move(peer), credentials.pid, daemonVersionIsVerified(credentials.pid)};
 }

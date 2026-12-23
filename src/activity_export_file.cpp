@@ -18,7 +18,7 @@ QString fileError(const QString& operation, int error)
 
 } // namespace
 
-QString writeActivityExport(const QString& path, const QByteArray& json)
+QString writePrivateExport(const QString& path, const QByteArray& contents)
 {
     const auto separator = path.lastIndexOf('/');
     const auto name = path.mid(separator + 1);
@@ -52,8 +52,8 @@ QString writeActivityExport(const QString& path, const QByteArray& json)
 
     QFile file;
     if (!file.open(temporary, QIODevice::WriteOnly, QFileDevice::DontCloseHandle) ||
-        file.write(json) != json.size() || !file.flush()) {
-        return QStringLiteral("Could not write the activity export. %1").arg(file.errorString());
+        file.write(contents) != contents.size() || !file.flush()) {
+        return QStringLiteral("Could not write the export. %1").arg(file.errorString());
     }
 
     int synced;
