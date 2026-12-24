@@ -273,7 +273,7 @@ void ConnectionPrompt::updateDeadline(const Prompt& request)
 {
     const auto remaining = std::chrono::ceil<std::chrono::seconds>(
         request.deadline - std::chrono::system_clock::now());
-    deadline_->setText(QString("Time to decide: %1 s").arg(std::max<int64_t>(0, remaining.count())));
+    deadline_->setText(QString("Time left: %1 s").arg(std::max<int64_t>(0, remaining.count())));
 }
 
 void ConnectionPrompt::dismiss()
