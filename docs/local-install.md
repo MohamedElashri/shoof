@@ -24,9 +24,16 @@ A systemd start hook verifies the stock daemon again whenever it starts.
 
 ## Connection prompts
 
-OpenSnitch asks Shoof about intercepted connections that have no matching rule. Check **Activity** for the reported action and rule. If a request is already open and you switch windows, use **Show pending request** in Shoof to return to it. [OpenSnitch getting started](https://github.com/evilsocket/opensnitch/wiki/Getting-started)
+OpenSnitch can ask Shoof for a decision when an intercepted connection has no matching rule. Check **Activity** for the action and rule OpenSnitch reports. [OpenSnitch getting started](https://github.com/evilsocket/opensnitch/wiki/Getting-started)
 
-Shoof requests foreground placement for new prompts. On Wayland, the compositor controls placement and focus. If a prompt stays in the background, Shoof sends a desktop notification that can reopen it. The notification omits connection details.
+The app name appears beside its icon. The bold destination below it is the reported hostname, or the IP address when no hostname is available. The prompt also shows the IP address, protocol, port, and executable path. Open **Details** to see the full path and user ID.
+
+- The duration menu defaults to **Until OpenSnitch restarts**. You can also choose **Once**, **5 minutes**, **1 hour**, or **Permanent**. Requests without an attributed user use **Once**.
+- Reusable rules default to the displayed IP address and port for the same executable, user, and protocol. You can select the reported hostname and port when available, or **Any destination**. Wider and permanent rules require confirmation.
+- **Activity** opens recent activity for the requesting executable. Use **Show pending request** to return while the request is still open.
+- Click **Deny** or **Allow**, or press **Space** with the button focused. Return and keypad Enter cannot activate either decision button.
+
+Shoof requests foreground placement for new prompts. On Wayland, the compositor controls placement and focus. If a prompt stays in the background, Shoof sends a desktop notification that can reopen it. The notification omits connection details. [GNOME focus policy](https://blogs.gnome.org/shell-dev/2024/09/20/understanding-gnome-shells-focus-stealing-prevention/)
 
 On desktops with a system tray, Shoof starts in the panel at login. Closing the dashboard keeps prompts available. Open the panel menu to show the dashboard, review a pending request, or quit Shoof. On desktops without a tray, Shoof opens the dashboard at login and closing it quits the app.
 

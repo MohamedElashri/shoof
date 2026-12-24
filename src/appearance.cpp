@@ -142,7 +142,12 @@ void applyAppearance(QApplication& app)
             color: palette(window-text);
             font-weight: 600;
         }
-        QFrame#connectionSummary, QWidget#daemonStatusBar {
+        QDialog#connectionPrompt { background: palette(base); }
+        QFrame#connectionSummary {
+            background: palette(window);
+            border-bottom: 1px solid palette(mid);
+        }
+        QWidget#daemonStatusBar {
             background: palette(base);
             border: 1px solid palette(mid);
             border-radius: 9px;
@@ -150,20 +155,32 @@ void applyAppearance(QApplication& app)
         QFrame#connectionSummary QLabel, QWidget#daemonStatusBar QLabel {
             background: transparent;
         }
+        QDialog#connectionPrompt QRadioButton::indicator {
+            width: 14px;
+            height: 14px;
+            border: 1px solid palette(mid);
+            border-radius: 8px;
+            background: palette(base);
+        }
+        QDialog#connectionPrompt QRadioButton::indicator:checked {
+            width: 6px;
+            height: 6px;
+            border: 5px solid %1;
+        }
         QLabel#dashboardTitle { font-size: 15pt; font-weight: 700; }
         QLabel[muted="true"] { color: %2; }
         QDialog#connectionPrompt QPushButton[decision="allow"],
         QDialog#connectionPrompt QPushButton[decision="deny"] {
             font-weight: 600;
-            min-height: 28px;
+            min-height: 22px;
         }
         QDialog#connectionPrompt QPushButton[decision="allow"] {
-            background: %7;
-            border-color: %7;
+            background: #287634;
+            border-color: #287634;
             color: #ffffff;
         }
         QDialog#connectionPrompt QPushButton[decision="allow"]:hover {
-            background: #293d88;
+            background: #205e2a;
         }
         QDialog#connectionPrompt QPushButton[decision="allow"]:focus,
         QDialog#connectionPrompt QPushButton[decision="deny"]:focus {
@@ -171,13 +188,11 @@ void applyAppearance(QApplication& app)
             outline: 1px solid %1;
         }
         QDialog#connectionPrompt QPushButton[decision="deny"] {
-            background: %3;
-            border-color: %4;
-            color: %5;
+            background: palette(alternate-base);
+            border-color: palette(mid);
+            color: palette(window-text);
         }
-        QDialog#connectionPrompt QPushButton[decision="deny"]:hover { background: %6; }
-    )").arg(dark ? "#acbaff" : accent.name(), muted.name(),
-            dark ? "#402932" : "#fff3f3", dark ? "#bd7e8d" : "#c58c91",
-            dark ? "#ffdde2" : "#8a2836", dark ? "#56313d" : "#ffe5e7", accent.name());
+        QDialog#connectionPrompt QPushButton[decision="deny"]:hover { background: palette(window); }
+    )").arg(dark ? "#acbaff" : accent.name(), muted.name());
     app.setStyleSheet(style);
 }

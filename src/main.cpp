@@ -1,5 +1,6 @@
 #include "activity_history.h"
 #include "appearance.h"
+#include "connection_prompt.h"
 #include "dashboard.h"
 #include "local_socket.h"
 #include "legacy_ui_service.h"
@@ -7,22 +8,13 @@
 #include "ui_service.h"
 
 #include <QApplication>
-#include <QComboBox>
-#include <QDialog>
-#include <QFrame>
-#include <QFormLayout>
-#include <QHBoxLayout>
-#include <QLabel>
 #include <QMenu>
 #include <QMessageBox>
-#include <QPlainTextEdit>
 #include <QPointer>
-#include <QPushButton>
 #include <QSocketNotifier>
 #include <QStandardPaths>
 #include <QSystemTrayIcon>
 #include <QTimer>
-#include <QVBoxLayout>
 #include <QWindow>
 #include <grpcpp/resource_quota.h>
 #include <grpcpp/server_builder.h>
@@ -35,7 +27,6 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -236,108 +227,10 @@ void showRows(std::shared_ptr<const std::vector<Row>>& shown,
     }
 }
 
-QString describeRuleMatch(const Prompt& connection, RuleScope scope)
-{
-    QString destination;
-    switch (scope) {
-    case RuleScope::ExactConnection:
-        destination = QString("Destination: %1\nPort: %2")
-            .arg(QString::fromStdString(connection.address), QString::number(connection.port));
-        break;
-    case RuleScope::ReportedHost:
-        destination = QString("Reported host: %1 (case-insensitive)\nPort: %2")
-            .arg(QString::fromStdString(connection.host), QString::number(connection.port));
-        break;
-    case RuleScope::AnyDestination:
-        destination = "Destination: Any address and port";
-        break;
-    }
-    return destination + QString("\nProtocol: %1\nUser ID: %2\nExecutable: %3")
-        .arg(QString::fromStdString(connection.protocol), QString::number(connection.uid),
-             QString::fromStdString(connection.path));
-}
-
 int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& installerStatus, bool startInTray)
 {
     app.setQuitOnLastWindowClosed(false);
-    QDialog prompt;
-    prompt.setObjectName("connectionPrompt");
-    prompt.setWindowTitle("shoof connection request");
-    prompt.setWindowFlag(Qt::WindowStaysOnTopHint);
-    prompt.setMinimumWidth(508);
-    auto* layout = new QVBoxLayout(&prompt);
-    layout->setContentsMargins(20, 20, 20, 20);
-    layout->setSpacing(13);
-    auto* summary = new QFrame(&prompt);
-    summary->setObjectName("connectionSummary");
-    auto* summaryLayout = new QVBoxLayout(summary);
-    summaryLayout->setContentsMargins(16, 13, 16, 13);
-    summaryLayout->setSpacing(4);
-    auto* application = new QLabel(summary);
-    application->setTextFormat(Qt::PlainText);
-    auto heading = application->font();
-    heading.setBold(true);
-    heading.setPointSizeF(std::max(heading.pointSizeF(), 10.0) + 10);
-    application->setFont(heading);
-    auto* executablePath = new QLabel(summary);
-    executablePath->setTextFormat(Qt::PlainText);
-    executablePath->setProperty("muted", true);
-    auto* destination = new QLabel(summary);
-    destination->setTextFormat(Qt::PlainText);
-    destination->setWordWrap(true);
-    auto* deadline = new QLabel(summary);
-    deadline->setProperty("muted", true);
-    summaryLayout->addWidget(application);
-    summaryLayout->addWidget(destination);
-    summaryLayout->addWidget(executablePath);
-    summaryLayout->addSpacing(4);
-    summaryLayout->addWidget(deadline);
-    auto* showDetails = new QPushButton("Show connection deta&ils", &prompt);
-    showDetails->setCheckable(true);
-    showDetails->setAutoDefault(false);
-    auto* viewActivity = new QPushButton("View application acti&vity", &prompt);
-    viewActivity->setAutoDefault(false);
-    auto* details = new QPlainTextEdit(&prompt);
-    details->setAccessibleName("Connection details");
-    details->setReadOnly(true);
-    details->setTabChangesFocus(true);
-    details->setFixedHeight(details->fontMetrics().lineSpacing() * 7 + 16);
-    details->hide();
-    QObject::connect(showDetails, &QPushButton::toggled, &prompt, [=, &prompt](bool shown) {
-        showDetails->setText(shown ? "Hide connection deta&ils" : "Show connection deta&ils");
-        details->setVisible(shown);
-        prompt.adjustSize();
-    });
-    auto* duration = new QComboBox(&prompt);
-    duration->addItem("Once", static_cast<int>(Duration::Once));
-    duration->addItem("5 minutes", static_cast<int>(Duration::FiveMinutes));
-    duration->addItem("1 hour", static_cast<int>(Duration::OneHour));
-    duration->addItem("Until OpenSnitch restarts", static_cast<int>(Duration::UntilRestart));
-    duration->addItem("Permanent", static_cast<int>(Duration::Permanent));
-    auto* scope = new QComboBox(&prompt);
-    auto* ruleOptions = new QFormLayout;
-    ruleOptions->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-    ruleOptions->setVerticalSpacing(8);
-    ruleOptions->addRow("Rule &duration", duration);
-    ruleOptions->addRow("Rule &scope", scope);
-    auto* buttons = new QHBoxLayout;
-    auto* deny = new QPushButton("Deny once", &prompt);
-    auto* allow = new QPushButton("Allow once", &prompt);
-    deny->setProperty("decision", "deny");
-    allow->setProperty("decision", "allow");
-    deny->setAutoDefault(false);
-    allow->setAutoDefault(false);
-    buttons->addWidget(deny, 1);
-    buttons->addWidget(allow, 1);
-    layout->addWidget(summary);
-    layout->addLayout(ruleOptions);
-    auto* inspection = new QHBoxLayout;
-    inspection->addWidget(showDetails);
-    inspection->addWidget(viewActivity);
-    inspection->addStretch();
-    layout->addLayout(inspection);
-    layout->addWidget(details);
-    layout->addLayout(buttons);
+    ConnectionPrompt prompt;
 
     ActivityHistory history(QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation));
     UiService::RuleRequests ruleRequests;
@@ -420,7 +313,7 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
     trayCheck.start();
 
     QPointer<QMessageBox> confirmation;
-    QObject::connect(viewActivity, &QPushButton::clicked, &prompt, [&] {
+    QObject::connect(&prompt, &ConnectionPrompt::activityRequested, &prompt, [&] {
         if (displayed && !confirmation) {
             notification.clear();
             prompt.hide();
@@ -435,23 +328,11 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
     QTimer updates;
     updates.setInterval(50);
 
-    const auto selectedDuration = [duration] {
-        return static_cast<Duration>(duration->currentData().toInt());
-    };
-    const auto selectedScope = [scope] {
-        return static_cast<RuleScope>(scope->currentData().toInt());
-    };
-    const auto needsConfirmation = [](Duration selected, RuleScope matchScope) {
-        return selected == Duration::Permanent ||
-               (selected != Duration::Once && matchScope != RuleScope::ExactConnection);
-    };
     const auto submit = [&](uint64_t id, Decision decision, Duration selected, RuleScope matchScope) {
         if (session && displayed && displayed->id == id && !session->disconnected()) {
             session->service.decide(id, decision, selected, matchScope);
             notification.clear();
-            allow->setEnabled(false);
-            deny->setEnabled(false);
-            prompt.hide();
+            prompt.dismiss();
         }
     };
     const auto decide = [&](Decision decision) {
@@ -459,9 +340,9 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
             return;
         }
         const auto id = displayed->id;
-        const auto selected = selectedDuration();
-        const auto matchScope = selected == Duration::Once ? RuleScope::ExactConnection : selectedScope();
-        if (!needsConfirmation(selected, matchScope)) {
+        const auto selected = prompt.duration();
+        const auto matchScope = prompt.scope();
+        if (!prompt.needsConfirmation()) {
             submit(id, decision, selected, matchScope);
             return;
         }
@@ -471,8 +352,7 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
                                     QString("Create %1 %2 rule").arg(lifetime, action), {},
                                     QMessageBox::Save | QMessageBox::Cancel, &prompt);
         box->setTextFormat(Qt::PlainText);
-        box->setText(QString("Rule duration: %1\n\n%2")
-                         .arg(duration->currentText(), describeRuleMatch(*displayed, matchScope)));
+        box->setText(prompt.confirmationText(*displayed));
         box->setDefaultButton(QMessageBox::Cancel);
         box->setAttribute(Qt::WA_DeleteOnClose);
         confirmation = box;
@@ -483,35 +363,7 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
         });
         box->open();
     };
-    const auto updateButtons = [=] {
-        const auto selected = selectedDuration();
-        if (selected == Duration::Once) {
-            allow->setText("Allow once");
-            deny->setText("Deny once");
-        } else if (selected == Duration::Permanent) {
-            allow->setText("Allow permanently...");
-            deny->setText("Deny permanently...");
-        } else if (needsConfirmation(selected, selectedScope())) {
-            allow->setText("Allow...");
-            deny->setText("Deny...");
-        } else {
-            allow->setText("Allow");
-            deny->setText("Deny");
-        }
-    };
-    QObject::connect(scope, &QComboBox::currentIndexChanged, &prompt, updateButtons);
-    const auto updateScope = [=, &prompt] {
-        const bool canSetScope = duration->isEnabled() && selectedDuration() != Duration::Once;
-        if (!canSetScope) {
-            scope->setCurrentIndex(0);
-        }
-        ruleOptions->setRowVisible(scope, canSetScope);
-        updateButtons();
-        prompt.adjustSize();
-    };
-    QObject::connect(duration, &QComboBox::currentIndexChanged, &prompt, updateScope);
-    QObject::connect(allow, &QPushButton::clicked, &prompt, [&] { decide(Decision::Allow); });
-    QObject::connect(deny, &QPushButton::clicked, &prompt, [&] { decide(Decision::Deny); });
+    QObject::connect(&prompt, &ConnectionPrompt::decisionRequested, &prompt, decide);
     const auto startSession = [&](DaemonPeer peer) {
         session.reset();
         try {
@@ -592,38 +444,9 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
             if (confirmation) {
                 confirmation->reject();
             }
-            allow->setEnabled(false);
-            deny->setEnabled(false);
             displayed = next;
             if (displayed) {
-                const auto path = QString::fromStdString(displayed->path);
-                const auto executable = path.section('/', -1);
-                application->setText(application->fontMetrics().elidedText(
-                    executable.isEmpty() ? path : executable, Qt::ElideMiddle, 400));
-                executablePath->setText(executablePath->fontMetrics().elidedText(path, Qt::ElideMiddle, 400));
-                const auto target = displayed->host.empty() ? displayed->address : displayed->host;
-                destination->setText(QString("Connecting to %1 on port %2")
-                                         .arg(QString::fromStdString(target), QString::number(displayed->port)));
-                auto connectionDetails = describeRuleMatch(*displayed, RuleScope::ExactConnection);
-                scope->clear();
-                scope->addItem("This address and port", static_cast<int>(RuleScope::ExactConnection));
-                if (!displayed->host.empty()) {
-                    connectionDetails += "\nReported host: " + QString::fromStdString(displayed->host);
-                    scope->addItem("This host and port", static_cast<int>(RuleScope::ReportedHost));
-                }
-                scope->addItem("Any destination", static_cast<int>(RuleScope::AnyDestination));
-                scope->setCurrentIndex(0);
-                details->setPlainText(connectionDetails);
-                showDetails->setChecked(false);
-                const bool canCreateRule = displayed->uid != std::numeric_limits<uint32_t>::max();
-                const auto initialDuration = canCreateRule ? Duration::UntilRestart : Duration::Once;
-                duration->setCurrentIndex(duration->findData(static_cast<int>(initialDuration)));
-                duration->setEnabled(canCreateRule);
-                updateScope();
-                allow->setEnabled(true);
-                deny->setEnabled(true);
-                prompt.adjustSize();
-                showDetails->setFocus();
+                prompt.setRequest(*displayed);
                 showPrompt();
                 if (wayland) {
                     QTimer::singleShot(300, &prompt, [&, id = displayed->id] {
@@ -638,18 +461,14 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
                     });
                 }
             } else {
-                prompt.hide();
-                details->clear();
+                prompt.dismiss();
             }
             dashboard.setPromptAvailable(displayed.has_value());
             openRequest->setEnabled(displayed.has_value());
             tray.setIcon(displayed ? pendingIcon : idleIcon);
         }
         if (displayed) {
-            const auto remaining = std::chrono::ceil<std::chrono::seconds>(
-                displayed->deadline - std::chrono::system_clock::now());
-            deadline->setText(QString("Time to decide: %1 s")
-                                  .arg(std::max<int64_t>(0, remaining.count())));
+            prompt.updateDeadline(*displayed);
         }
 
         showRows(shownActivity, history.displayedRows(), [&](const auto& rows) { dashboard.setActivity(rows); });

@@ -3,7 +3,7 @@ project(shoof LANGUAGES CXX)
 
 option(SHOOF_NOBLE_DEB "Build an Ubuntu 24.04 amd64 DEB" OFF)
 option(SHOOF_FEDORA_RPM "Build a Fedora 44 x86_64 RPM" OFF)
-set(SHOOF_PACKAGE_VERSION "0.1.3" CACHE STRING "Version for native packages")
+set(SHOOF_PACKAGE_VERSION "0.1.4" CACHE STRING "Version for native packages")
 if(SHOOF_NOBLE_DEB AND SHOOF_FEDORA_RPM)
     message(FATAL_ERROR "Select one package format per build")
 endif()
@@ -88,7 +88,7 @@ target_link_libraries(shoof_history PUBLIC Qt6::Core PRIVATE SQLite::SQLite3)
 
 set(shoof_dashboard_sources
     src/dashboard.cpp src/activity_export_file.cpp src/rule_draft.cpp src/blocklist_draft.cpp)
-add_executable(shoof src/main.cpp src/appearance.cpp src/local_socket.cpp src/prompt_notification.cpp
+add_executable(shoof src/main.cpp src/appearance.cpp src/connection_prompt.cpp src/local_socket.cpp src/prompt_notification.cpp
     src/prompt_notification.h ${shoof_dashboard_sources})
 set_target_properties(shoof PROPERTIES AUTOMOC ON)
 target_compile_features(shoof PRIVATE cxx_std_20)
@@ -102,6 +102,12 @@ if(BUILD_TESTING)
     target_link_libraries(ui_service_test PRIVATE shoof_service)
     add_test(NAME ui_service COMMAND ui_service_test)
     set_tests_properties(ui_service PROPERTIES TIMEOUT 10)
+
+    add_executable(connection_prompt_test tests/connection_prompt_test.cpp src/connection_prompt.cpp src/appearance.cpp)
+    set_target_properties(connection_prompt_test PROPERTIES AUTOMOC ON)
+    target_link_libraries(connection_prompt_test PRIVATE Qt6::Widgets shoof_service)
+    add_test(NAME connection_prompt COMMAND connection_prompt_test)
+    set_tests_properties(connection_prompt PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 10)
 
     add_executable(dashboard_test tests/dashboard_test.cpp ${shoof_dashboard_sources})
     target_include_directories(dashboard_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
