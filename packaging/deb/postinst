@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+
+if [ "$1" = configure ]; then
+    /usr/libexec/shoof-setup --package-action configure
+fi

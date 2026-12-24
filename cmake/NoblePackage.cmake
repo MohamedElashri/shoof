@@ -19,6 +19,9 @@ set(CPACK_DEBIAN_PACKAGE_SECTION "net")
 set(CPACK_INSTALL_DEFAULT_DIRECTORY_PERMISSIONS
     OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
 set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA
+    "${PROJECT_SOURCE_DIR}/packaging/deb/postinst;${PROJECT_SOURCE_DIR}/packaging/deb/prerm;${PROJECT_SOURCE_DIR}/packaging/deb/postrm")
+set(CPACK_DEBIAN_PACKAGE_CONTROL_STRICT_PERMISSION ON)
 # The Wayland plug-in is loaded dynamically, and an extracted SDK has no dpkg ownership data for gRPC.
 # SQLite's open flags and database settings require a newer version than its linked symbols.
 set(CPACK_DEBIAN_PACKAGE_DEPENDS

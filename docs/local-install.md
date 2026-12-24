@@ -4,20 +4,23 @@ Download the package for your system and `SHA256SUMS` from [GitHub Releases](htt
 
 ## Automatic setup
 
-Start OpenSnitch at its default local endpoint. Both installers support the upstream 1.7.2-1 and 1.8.0-1 daemon packages. The DEB installer also supports Ubuntu 24.04's OpenSnitch `1.5.8.1-1ubuntu0.24.04.3`. [Upstream 1.7.2](https://github.com/evilsocket/opensnitch/releases/tag/v1.7.2) · [Upstream 1.8.0](https://github.com/evilsocket/opensnitch/releases/tag/v1.8.0) · [Ubuntu package](https://launchpad.net/ubuntu/+source/opensnitch/1.5.8.1-1ubuntu0.24.04.3)
+Start OpenSnitch at its default local endpoint. Shoof supports upstream OpenSnitch 1.7.2-1 and 1.8.0-1, and its DEB also supports Ubuntu 24.04's `1.5.8.1-1ubuntu0.24.04.3`. [Upstream 1.7.2](https://github.com/evilsocket/opensnitch/releases/tag/v1.7.2) · [Upstream 1.8.0](https://github.com/evilsocket/opensnitch/releases/tag/v1.8.0) · [Ubuntu package](https://launchpad.net/ubuntu/+source/opensnitch/1.5.8.1-1ubuntu0.24.04.3)
 
-Download the shoof package and matching installer into the same folder. For first-time setup, quit shoof if it is already open. Run the command from your desktop user's terminal.
+### Ubuntu 24.04 amd64
 
-| System | Package | Command |
-| --- | --- | --- |
-| Ubuntu 24.04 amd64 | DEB | `chmod +x install-shoof && ./install-shoof` |
-| Fedora 44 x86_64 | RPM | `chmod +x install-shoof-fedora && ./install-shoof-fedora` |
+Install the DEB with your package manager or run `sudo apt install ./shoof_VERSION_amd64.deb` using the downloaded filename. With one active local graphical session, the package starts Shoof, verifies its connection to the running stock daemon, and enables it at login.
 
-With one administrator approval, setup installs shoof, connects the running daemon, and enables shoof at login. A systemd start hook verifies the stock daemon again whenever it starts.
+If setup was skipped, sign in to a local desktop, start a supported OpenSnitch daemon, and quit Shoof if it is already open. Run `sudo dpkg-reconfigure shoof` to retry. The matching `install-shoof` helper is also available for explicitly selecting the desktop account from its terminal.
 
-To upgrade, run the installer matching the newer package, then quit and reopen shoof. Before uninstalling, run the installer with `--restore` to return to the previous frontend and remove the hook.
+Install a newer DEB to upgrade, then quit and reopen Shoof. Removing the DEB restores the OpenSnitch frontend address recorded by automatic setup.
 
 On Ubuntu's 1.5.8.1 build, a denied TCP connection can prompt again on a retry after Deny Once. That build provides connection activity and rules. Alerts and the structured system firewall view require a newer daemon.
+
+### Fedora 44 x86_64
+
+Download the RPM and matching `install-shoof-fedora` into the same folder. From your desktop terminal, run `chmod +x install-shoof-fedora && ./install-shoof-fedora`. Use the matching helper to upgrade, and run it with `--restore` before uninstalling.
+
+A systemd start hook verifies the stock daemon again whenever it starts.
 
 ## Connection prompts
 

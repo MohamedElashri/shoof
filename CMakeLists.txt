@@ -3,7 +3,7 @@ project(shoof LANGUAGES CXX)
 
 option(SHOOF_NOBLE_DEB "Build an Ubuntu 24.04 amd64 DEB" OFF)
 option(SHOOF_FEDORA_RPM "Build a Fedora 44 x86_64 RPM" OFF)
-set(SHOOF_PACKAGE_VERSION "0.1.2" CACHE STRING "Version for native packages")
+set(SHOOF_PACKAGE_VERSION "0.1.3" CACHE STRING "Version for native packages")
 if(SHOOF_NOBLE_DEB AND SHOOF_FEDORA_RPM)
     message(FATAL_ERROR "Select one package format per build")
 endif()
@@ -151,6 +151,7 @@ install(FILES LICENSE third_party/opensnitch/README.md
 
 if(SHOOF_NOBLE_DEB)
     install(FILES packaging/copyright DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/shoof")
+    install(PROGRAMS packaging/install-shoof DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}" RENAME shoof-setup)
     include(cmake/NoblePackage.cmake)
 elseif(SHOOF_FEDORA_RPM)
     include(cmake/FedoraPackage.cmake)

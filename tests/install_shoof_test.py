@@ -114,6 +114,61 @@ class InstallerTest(unittest.TestCase):
             os.close(write_fd)
             os.close(read_fd)
 
+    def test_package_setup_selects_only_one_matching_local_desktop(self):
+        def session(session_id, uid, *, active="yes", remote="no", kind="wayland", seat="seat0"):
+            return (f"Id={session_id}\nUser={uid}\nClass=user\nActive={active}\n"
+                    f"Remote={remote}\nSeat={seat}\nType={kind}")
+
+        desktop = session("4", self.uid)
+        remote = session("7", 1001, remote="yes", seat="")
+        rows = "4 1000 tester seat0\n7 1001 remote"
+        with (patch.dict(os.environ, {}, clear=True),
+              patch.object(installer, "query", side_effect=[rows, f"{desktop}\n\n{remote}"])):
+            self.assertEqual(installer.graphical_session(), ("4", self.uid, "wayland"))
+        for records, environment in (
+            (f"{desktop}\n\n{session('7', 1001, kind='x11', seat='seat1')}", {}),
+            (f"{desktop}\n\n{session('7', self.uid, active='no', kind='x11')}", {}),
+            (f"{session('4', self.uid, active='no')}\n\n{remote}", {}),
+            (f"{desktop}\n\n{remote}", {"SUDO_UID": "1001"}),
+            (desktop, {}),
+        ):
+            with (self.subTest(records=records, environment=environment),
+                  patch.dict(os.environ, environment, clear=True),
+                  patch.object(installer, "query", side_effect=[rows, records])):
+                with self.assertRaises(installer.InstallError):
+                    installer.graphical_session()
+
+    def test_package_setup_hands_off_the_installed_frontend_without_apt(self):
+        config = self.stock, object()
+        desktop = ("4", self.uid, "wayland")
+        runtime = Path(f"/run/user/{self.uid}")
+        account = SimpleNamespace(pw_uid=self.uid)
+        with (patch.object(installer, "read_regular", return_value=config),
+              patch.object(installer, "optional_file", return_value=None),
+              patch.object(installer, "graphical_session", return_value=desktop),
+              patch.object(installer, "runtime_directory", return_value=runtime),
+              patch.object(installer, "stock_daemon", return_value="123"),
+              patch.object(installer, "check_stock_socket") as stock_socket,
+              patch.object(installer.pwd, "getpwuid", return_value=account),
+              patch.object(installer, "connect_frontend") as connect,
+              patch.object(installer, "install_package") as install):
+            installer.configure_installed()
+            stock_socket.assert_called_once_with(self.uid)
+            connect.assert_called_once_with(account, {"XDG_RUNTIME_DIR": str(runtime),
+                                                      "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus"},
+                                            config, "123", desktop)
+            install.assert_not_called()
+
+    def test_existing_managed_connection_is_left_in_place_on_package_upgrade(self):
+        with (patch.object(installer, "read_regular", return_value=(self.changed, object())),
+              patch.object(installer, "optional_file",
+                           side_effect=[installer.receipt_data(self.uid), installer.autostart_entry(self.uid)]),
+              patch.object(installer, "graphical_session") as session,
+              patch.object(installer, "connect_frontend") as connect):
+            installer.configure_installed()
+            session.assert_not_called()
+            connect.assert_not_called()
+
     def test_unknown_package_never_reaches_apt(self):
         with tempfile.TemporaryDirectory() as directory:
             package = Path(directory) / installer.PACKAGE_NAME

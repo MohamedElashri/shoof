@@ -27,9 +27,9 @@ On desktops with a system tray, use the Shoof panel icon to reopen the dashboard
 
 Get packages from [GitHub Releases](https://github.com/MohamedElashri/shoof/releases).
 
-- **Ubuntu 24.04 amd64** uses the DEB and matching `install-shoof` helper.
+- **Ubuntu 24.04 amd64** uses the DEB directly.
 - **Fedora 44 x86_64** uses the RPM and matching `install-shoof-fedora` helper.
 
-The helper connects a [supported stock OpenSnitch installation](docs/local-install.md#automatic-setup) to shoof with one administrator approval.
+Setup connects a [supported stock OpenSnitch installation](docs/local-install.md#automatic-setup) to Shoof with one administrator approval.
 
 See [installation and rollback](docs/local-install.md) or [build from source](docs/development.md). Shoof is licensed under [GPL-3.0-or-later](LICENSE).

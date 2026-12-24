@@ -2,6 +2,7 @@
 """Install or upgrade shoof and connect it to stock OpenSnitch."""
 
 import argparse
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -15,7 +16,7 @@ import subprocess
 import sys
 import tempfile
 
-PACKAGE_VERSION = "0.1.2"
+PACKAGE_VERSION = "0.1.3"
 PACKAGE_FORMAT = "deb"
 PACKAGE_NAME = (f"shoof_{PACKAGE_VERSION}_amd64.deb" if PACKAGE_FORMAT == "deb"
                 else f"shoof-{PACKAGE_VERSION}-1.fc44.x86_64.rpm")
@@ -40,6 +41,7 @@ STOCK_DEB_PACKAGES = {
 STOCK_WIRE_VERSIONS = ("1.5.8", "1.7.2", "1.8.0")
 CONFIG = Path("/etc/opensnitchd/default-config.json")
 LAUNCHER = Path("/usr/bin/shoof")
+INSTALLED_SETUP = Path("/usr/libexec/shoof-setup")
 STATE_DIR = Path("/var/lib/shoof")
 RECEIPT = STATE_DIR / "installation.json"
 AUTOSTART = Path("/etc/xdg/autostart/shoof-managed.desktop")
@@ -53,6 +55,10 @@ MAX_PACKAGE_SIZE = 4 * 1024 * 1024
 
 
 class InstallError(Exception):
+    pass
+
+
+class RollbackError(InstallError):
     pass
 
 
@@ -325,13 +331,53 @@ def clear_daemon_identity(uid):
         sync_directory(DAEMON_IDENTITY.parent)
 
 
-def check_runtime(uid, env):
+def runtime_directory(uid):
     runtime = Path(f"/run/user/{uid}")
     info = runtime.lstat()
-    if (env.get("XDG_RUNTIME_DIR") != str(runtime) or not stat.S_ISDIR(info.st_mode)
-            or info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
+        raise InstallError("The desktop account has no private runtime directory.")
+    return runtime
+
+
+def check_runtime(uid, env):
+    if (env.get("XDG_RUNTIME_DIR") != str(runtime_directory(uid))
             or not (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"))):
         raise InstallError("Run the installer from a terminal in your desktop session.")
+
+
+def graphical_session():
+    rows = query("/usr/bin/loginctl", "--no-legend", "--no-pager", "list-sessions").splitlines()
+    ids = [row.split()[0] for row in rows if row.split()]
+    if (not ids or len(ids) > 64
+            or any(not session.isascii() or not session.isalnum() for session in ids)):
+        raise InstallError("Could not identify one active local graphical session.")
+    keys = ("Id", "User", "Class", "Active", "Remote", "Seat", "Type")
+    properties = query("/usr/bin/loginctl", "--no-pager", "--all",
+                       *(f"--property={key}" for key in keys), "show-session", *ids)
+    desktops = []
+    graphical_users = []
+    seen = set()
+    for record in properties.split("\n\n"):
+        fields = dict(line.split("=", 1) for line in record.splitlines())
+        if fields.keys() != set(keys) or fields["Id"] in seen:
+            raise InstallError("Could not verify the local desktop sessions.")
+        seen.add(fields["Id"])
+        uid = fields["User"]
+        if (fields["Class"] != "user" or fields["Type"] not in ("x11", "wayland")
+                or not uid.isascii() or not uid.isdecimal() or not 0 < int(uid) < 2**32 - 1):
+            continue
+        graphical_users.append(int(uid))
+        if fields["Active"] == "yes" and fields["Remote"] == "no" and fields["Seat"]:
+            desktops.append((fields["Id"], int(uid), fields["Type"]))
+    if seen != set(ids) or len(desktops) != 1:
+        raise InstallError("Could not identify one active local graphical session.")
+    desktop = desktops[0]
+    if graphical_users.count(desktop[1]) != 1:
+        raise InstallError("The active desktop account has more than one graphical session.")
+    sudo_uid = os.environ.get("SUDO_UID")
+    if sudo_uid is not None and sudo_uid != str(desktop[1]):
+        raise InstallError("The installing account is not the active desktop user.")
+    return desktop
 
 
 def check_stock_socket(uid):
@@ -351,6 +397,17 @@ def expect_status(fd, marker, seconds):
 
 def receipt_data(uid):
     return f'{{"uid":{uid}}}\n'.encode()
+
+
+def managed_uid():
+    stored = optional_file(RECEIPT)
+    if stored is None:
+        return None
+    decoded = json.loads(stored)
+    uid = decoded.get("uid") if isinstance(decoded, dict) else None
+    if type(uid) is not int or not 0 < uid < 2**32 - 1 or stored != receipt_data(uid):
+        raise InstallError("The installed Shoof connection record needs review.")
+    return uid
 
 
 def restore(uid):
@@ -441,21 +498,42 @@ def install(account, package, env):
     install_package(package)
     if stock_daemon(uid) != daemon_pid:
         raise InstallError("The OpenSnitch service changed during package installation.")
+    connect_frontend(account, env, config, daemon_pid)
+
+
+def connect_frontend(account, env, config, daemon_pid, desktop=None):
+    uid = account.pw_uid
     env.update(HOME=account.pw_dir, USER=account.pw_name, LOGNAME=account.pw_name,
                PATH="/usr/bin:/bin")
+    user = dict(user=uid, group=account.pw_gid,
+                extra_groups=os.getgrouplist(account.pw_name, account.pw_gid),
+                cwd=account.pw_dir, env=env)
     read_fd, write_fd = os.pipe()
     process = None
+    unit = f"shoof-package-{os.urandom(8).hex()}.service" if desktop else None
     try:
         try:
-            process = subprocess.Popen([str(LAUNCHER), "--installer-status-fd", str(write_fd)],
-                                       user=uid, group=account.pw_gid,
-                                       extra_groups=os.getgrouplist(account.pw_name, account.pw_gid),
-                                       cwd=account.pw_dir, env=env, pass_fds=(write_fd,),
-                                       start_new_session=True, stdin=subprocess.DEVNULL,
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if unit:
+                # The desktop service inherits the user manager's display variables, outside APT's cgroup.
+                command = ["/usr/bin/systemd-run", "--user", "--pipe", "--quiet", "--collect",
+                           "--no-ask-password", "--service-type=exec", "--unit=" + unit,
+                           "--setenv=QT_QPA_PLATFORM=" + ("wayland" if desktop[2] == "wayland" else "xcb"),
+                           "--", "/bin/sh", "-c",
+                           'exec 3>&1; exec /usr/bin/shoof --installer-status-fd 3 >/dev/null']
+                process = subprocess.Popen(command, **user, start_new_session=True, stdin=subprocess.DEVNULL,
+                                           stdout=write_fd, stderr=subprocess.DEVNULL)
+            else:
+                process = subprocess.Popen([str(LAUNCHER), "--installer-status-fd", str(write_fd)],
+                                           **user, pass_fds=(write_fd,), start_new_session=True,
+                                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL)
         finally:
             os.close(write_fd)
         expect_status(read_fd, b"L", 12)
+        if desktop:
+            if graphical_session() != desktop:
+                raise InstallError("The active desktop session changed during setup.")
+            check_stock_socket(uid)
         write_file(RECEIPT, receipt_data(uid))
         publish_daemon_identity(uid, daemon_pid)
         install_start_verification(uid)
@@ -463,20 +541,61 @@ def install(account, package, env):
         expect_status(read_fd, b"C", 25)
         if stock_daemon(uid) != daemon_pid:
             raise InstallError("The OpenSnitch service changed during the GUI switch.")
+        if desktop and graphical_session() != desktop:
+            raise InstallError("The active desktop session changed during setup.")
         write_file(AUTOSTART, autostart_entry(uid))
     except (Exception, KeyboardInterrupt):
         try:
             if optional_file(RECEIPT) == receipt_data(uid):
                 restore(uid)
-        except (InstallError, OSError):
-            raise InstallError("Automatic rollback could not finish. Use --restore to retry.") from None
-        if process is not None and process.poll() is None:
+        except (InstallError, OSError, subprocess.SubprocessError):
+            raise RollbackError("Automatic rollback could not finish. Retry the restore before removing Shoof.") from None
+        if unit and process is not None:
+            subprocess.run(["/usr/bin/systemctl", "--user", "--no-ask-password", "stop", unit], **user,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=7, check=False)
+        elif process is not None and process.poll() is None:
             process.terminate()
             process.wait(timeout=5)
         raise
     finally:
         os.close(read_fd)
+        # With --pipe, systemd-run waits for the frontend. The service belongs to the user manager.
+        if unit and process is not None and process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
     print("Installed shoof and connected to stock OpenSnitch.")
+
+
+def configure_installed():
+    stored = managed_uid()
+    config = read_regular(CONFIG)
+    current = config_address(config[0])
+    entry = optional_file(AUTOSTART)
+    if stored is not None:
+        if current == destination(stored) and entry == autostart_entry(stored):
+            return
+        if current in (STOCK_ADDRESS, destination(stored)) and entry is None:
+            try:
+                restore(stored)
+            except (InstallError, OSError, subprocess.SubprocessError):
+                raise RollbackError("Could not recover the previous Shoof setup.") from None
+            config = read_regular(CONFIG)
+            current = config_address(config[0])
+        else:
+            raise InstallError("The previous Shoof setup needs review.")
+    if current != STOCK_ADDRESS or entry is not None:
+        raise InstallError("Automatic setup requires an unmanaged stock OpenSnitch GUI address.")
+    check_local_auth(config[0])
+    desktop = graphical_session()
+    uid = desktop[1]
+    runtime = runtime_directory(uid)
+    daemon_pid = stock_daemon(uid)
+    check_stock_socket(uid)
+    account = pwd.getpwuid(uid)
+    connect_frontend(account, {"XDG_RUNTIME_DIR": str(runtime),
+                               "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus"},
+                     config, daemon_pid, desktop)
 
 
 def interrupted(_signum, _frame):
@@ -488,12 +607,19 @@ def main():
     parser.add_argument("package", nargs="?", type=Path)
     parser.add_argument("--restore", action="store_true", help="restore the previous OpenSnitch frontend")
     parser.add_argument("--desktop-env", help=argparse.SUPPRESS)
+    parser.add_argument("--package-action", choices=("configure", "remove"), help=argparse.SUPPRESS)
     args = parser.parse_args()
+    script = Path(__file__).resolve()
+    if args.package_action:
+        if (PACKAGE_FORMAT != "deb" or os.geteuid() != 0 or script != INSTALLED_SETUP
+                or args.restore or args.package or args.desktop_env is not None):
+            parser.error("Package setup is reserved for the installed Debian package.")
+        package_action(args.package_action)
+        return
     if args.restore and args.package:
         parser.error("--restore takes no package argument")
     if not args.restore and not PACKAGE_SHA256:
         parser.error("Use the matching installer from GitHub Releases.")
-    script = Path(__file__).resolve()
     if os.geteuid() != 0:
         if args.desktop_env is not None:
             parser.error("--desktop-env is only used internally")
@@ -510,9 +636,41 @@ def main():
                                         for key, value in env.items()):
         raise InstallError("Invalid desktop session environment.")
 
-    signal.signal(signal.SIGTERM, interrupted)
     if PACKAGE_FORMAT == "rpm":
         check_release()
+    with setup_lock():
+        if args.restore:
+            restore(account.pw_uid)
+        else:
+            install(account, args.package or script.with_name(PACKAGE_NAME), env)
+
+
+def package_action(action):
+    if action == "remove":
+        if not STATE_DIR.exists():
+            return
+        with setup_lock():
+            uid = managed_uid()
+            if uid is not None:
+                restore(uid)
+        return
+    try:
+        with setup_lock():
+            configure_installed()
+    except RollbackError:
+        raise
+    except BlockingIOError:
+        # The standalone installer holds this lock when it invokes APT.
+        return
+    except InstallError as error:
+        print(f"shoof: installed without connecting to OpenSnitch. {error}", file=sys.stderr)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        print("shoof: installed without connecting to OpenSnitch. The local setup was unavailable.", file=sys.stderr)
+
+
+@contextmanager
+def setup_lock():
+    signal.signal(signal.SIGTERM, interrupted)
     for path in (CONFIG.parent, STATE_DIR.parent, AUTOSTART.parent, DAEMON_IDENTITY.parent):
         root_directory(path)
     STATE_DIR.mkdir(mode=0o700, exist_ok=True)
@@ -520,10 +678,7 @@ def main():
     lock = os.open(STATE_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if args.restore:
-            restore(account.pw_uid)
-        else:
-            install(account, args.package or script.with_name(PACKAGE_NAME), env)
+        yield
     finally:
         os.close(lock)
 

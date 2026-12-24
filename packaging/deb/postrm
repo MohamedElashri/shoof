@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+
+if [ "$1" = purge ]; then
+    rmdir /var/lib/shoof 2>/dev/null || true
+fi
