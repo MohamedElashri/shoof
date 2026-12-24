@@ -17,7 +17,6 @@
   <a href="#install">Install</a> |
   <a href="#quick-start">Quick start</a> |
   <a href="#screenshots">Screenshots</a> |
-  <a href="docs/local-install.md">User guide</a> |
   <a href="docs/development.md">Build from source</a>
 </p>
 
@@ -33,26 +32,40 @@ Shoof is built with Qt 6 and runs as your desktop user. The stock [OpenSnitch](h
 
 ## Install
 
-Choose your package and `SHA256SUMS` from the [latest stable release](https://github.com/MohamedElashri/shoof/releases/latest). Start a supported OpenSnitch daemon before setting up the connection to Shoof.
+Download your package, its helper if needed, and `SHA256SUMS` from the [latest stable release](https://github.com/MohamedElashri/shoof/releases/latest). In the download directory, run `sha256sum --check --strict --ignore-missing SHA256SUMS` and check that each file you plan to use reports `OK`.
 
-| Platform | Package | Setup |
+Start a supported stock OpenSnitch daemon at `unix:///tmp/osui.sock` before automatic setup.
+
+| Platform | Package | Supported OpenSnitch versions |
 | --- | --- | --- |
-| Ubuntu 24.04 amd64 | DEB | Install the DEB directly. It can connect to OpenSnitch when it finds an eligible local graphical session. [Ubuntu instructions](docs/local-install.md#ubuntu-2404-amd64) |
-| Fedora 44 x86_64 | RPM | Run the matching `install-shoof-fedora` helper beside the RPM from your desktop session. [Fedora instructions](docs/local-install.md#fedora-44-x86_64) |
+| Ubuntu 24.04 amd64 | DEB | Upstream `1.7.2-1` or `1.8.0-1`, or Ubuntu `1.5.8.1-1ubuntu0.24.04.3` |
+| Fedora 44 x86_64 | RPM | Upstream `1.7.2-1` or `1.8.0-1` |
 
-See the [installation and rollback guide](docs/local-install.md) for supported daemon versions, checksum verification, and troubleshooting.
+- **Ubuntu.** Install the DEB with your package manager or pass its path to `sudo apt install`. The installer can connect Shoof from an eligible local graphical session. If Shoof stays disconnected while OpenSnitch is active, quit Shoof and run `sudo dpkg-reconfigure shoof`. If setup still cannot select your session, run `chmod +x install-shoof && ./install-shoof` beside the matching DEB from your desktop terminal.
+- **Fedora.** Run `chmod +x install-shoof-fedora && ./install-shoof-fedora` beside the matching RPM from your desktop terminal.
+
+To upgrade, use the same install steps with the newer release files, then quit and reopen Shoof. To uninstall on Ubuntu, run `sudo apt remove shoof` to restore the previous frontend address from automatic setup. On Fedora, run `./install-shoof-fedora --restore` before `sudo dnf remove shoof`.
+
+<details>
+<summary>Manual connection for source builds</summary>
+
+With stock OpenSnitch 1.8.0 and simple local authentication, record the daemon's current `Server.Address`. Start Shoof and set the address to `unix:///run/user/<uid>/shoof/osui.sock`, substituting your desktop UID and actual runtime path. Restore the original address to switch back. [OpenSnitch configuration](https://github.com/evilsocket/opensnitch/wiki/Configurations)
+
+</details>
 
 ## Quick start
 
-1. Open **Monitor** (`Ctrl+1`) to group connections by app or destination. Use `Ctrl+F` to find an app, host, or rule, then select a connection to inspect its latest event. [Activity guide](docs/local-install.md#activity-and-desktop-controls)
-2. When Shoof asks about a connection, choose a rule scope and duration, then click **Allow** or **Deny**. [Connection prompts](docs/local-install.md#connection-prompts)
-3. Open **Rules** (`Ctrl+2`) to inspect matching conditions or enable and disable supported rules. OpenSnitch 1.7.2 and 1.8.0 also support pausing and resuming application filtering. [Changing enforcement](docs/local-install.md#changing-enforcement)
+1. Open **Monitor** (`Ctrl+1`) to group connections by app or destination. Use `Ctrl+F` to find an app, host, or rule, then select a connection to inspect its latest event.
+2. When Shoof asks about a connection, choose a rule scope and duration, then click **Allow** or **Deny**.
+3. Open **Rules** (`Ctrl+2`) to inspect matching conditions or enable and disable supported rules.
 
-Open **Views > Bandwidth** for live system-wide rates or **Views > Map** for an [offline country map](third_party/geography/NOTICE.md). The event log can export filtered observations, and saved history is opt-in. You can [export disabled rule drafts and prepare blocklists](docs/local-install.md#rule-drafts-and-blocklists).
+On OpenSnitch 1.7.2 and 1.8.0, use **Preferences > Application filtering** to pause or resume interception. Pausing lets new connections bypass application rules, and closing Shoof leaves the pause in place. Check OpenSnitch's state before resuming after a reconnect.
+
+Open **Views > Bandwidth** for system-wide rates or **Views > Map** for an [offline country map](third_party/geography/NOTICE.md). The event log can export filtered observations, and saved history is opt-in. Use **Rules > Draft rule** to export a disabled rule or **Views > List sources > Prepare list** to normalize a blocklist.
 
 ## Screenshots
 
-**Decide how narrowly a rule should match.** The connection prompt shows a hostname that OpenSnitch previously reported at a different IP address. [Connection prompts guide](docs/local-install.md#connection-prompts)
+**Decide how narrowly a rule should match.** The connection prompt shows a hostname that OpenSnitch previously reported at a different IP address.
 
 <p align="center">
   <picture>
@@ -62,7 +75,7 @@ Open **Views > Bandwidth** for live system-wide rates or **Views > Map** for an 
   <sub>Full size in <a href="docs/images/shoof-prompt.png">light</a> and <a href="docs/images/shoof-prompt-dark.png">dark</a>.</sub>
 </p>
 
-**See what a rule matches.** The Rules inspector shows the reported conditions for the same denied connection shown in Monitor. [Rule controls guide](docs/local-install.md#changing-enforcement)
+**See what a rule matches.** The Rules inspector shows the reported conditions for the same denied connection shown in Monitor.
 
 <p align="center">
   <picture>
@@ -72,7 +85,7 @@ Open **Views > Bandwidth** for live system-wide rates or **Views > Map** for an 
   <sub>Full size in <a href="docs/images/shoof-rules.png">light</a> and <a href="docs/images/shoof-rules-dark.png">dark</a>.</sub>
 </p>
 
-**See where recent connections went.** The offline map groups sample destinations by country. Select a country to open its connections in Monitor. [Activity guide](docs/local-install.md#activity-and-desktop-controls)
+**See where recent connections went.** The offline map groups sample destinations by country. Select a country to open its connections in Monitor.
 
 <p align="center">
   <picture>
