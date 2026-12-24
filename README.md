@@ -9,17 +9,19 @@ Shoof is a native Qt 6 desktop frontend for [OpenSnitch](https://github.com/evil
 
 ![Shoof activity dashboard showing a traffic chart and details for a denied connection](docs/images/shoof-activity.png)
 
-*Shown with sample traffic.*
+*Shown with sample traffic.* [Connection prompt screenshot](docs/images/shoof-prompt.png)
 
 ## What you can do
 
-- Allow or deny connections. **Once** is the default, with **5 minutes**, **1 hour**, **Until OpenSnitch restarts**, and **Permanent** also available.
+- Allow or deny connections. **Until OpenSnitch restarts** is the default, with **Once**, **5 minutes**, **1 hour**, and **Permanent** also available.
 - Match reusable rules by address and port, reported hostname and port, or any destination for the same application, user, and protocol. Broader and permanent rules require confirmation.
-- Filter recent activity by application, destination, hostname, time, or action. Drag across the activity chart to focus on a time range. Inspect reported rules, add notes, and export a filtered view.
+- Browse recent activity by application and destination, or open an application's activity from a prompt. Filter observations, inspect reported rules, add notes, and export the filtered view.
 - Inspect the rule inventory, list sources, daemon statistics, alerts, and reported system firewall settings.
 - Export disabled rule drafts and preview OpenSnitch-compatible blocklists. [Review and apply drafts](docs/local-install.md#rule-drafts-and-blocklists).
 
 Activity is kept in memory by default. Saving it across launches is opt-in.
+
+On desktops with a system tray, use the Shoof panel icon to reopen the dashboard, review a pending request, or quit.
 
 ## Install
 

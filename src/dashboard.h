@@ -29,6 +29,8 @@ class QTableWidget;
 class QTableWidgetItem;
 class QThread;
 class QTimer;
+class QTreeWidget;
+class QTreeWidgetItem;
 
 class Dashboard final : public QMainWindow {
 public:
@@ -36,11 +38,14 @@ public:
 
     Dashboard(std::function<void()> showPrompt, std::function<void()> quit,
               std::function<void()> clearActivity, std::function<void(bool)> saveActivity,
-              SaveActivityNote saveActivityNote);
+              SaveActivityNote saveActivityNote, std::function<void()> closed = {});
 
+    void present();
+    void showAbout();
     void setStatus(const QString& status);
     void setPromptAvailable(bool available);
     void setActivity(const std::vector<ActivityRow>& activity);
+    void inspectApplication(const std::string& path, std::uint32_t uid);
     void setAlerts(const std::vector<AlertRow>& alerts);
     void setRules(const std::vector<RuleRow>& rules, bool truncated = false);
     void setDaemonSettings(const DaemonSettings* settings);
@@ -58,6 +63,9 @@ private:
     void refreshApplications();
     void refreshDestinations();
     void refreshReportedHosts();
+    void refreshActivityGroups();
+    void selectActivityGroup(QTreeWidgetItem* item);
+    void syncActivityGroupSelection();
     void refreshActivity();
     void refreshActivitySelection();
     int currentRuleRow(const ActivityRow& activity) const;
@@ -94,6 +102,8 @@ private:
         auto operator<=>(const DestinationKey&) const = default;
     };
     const DestinationKey& destinationKey(const QTableWidgetItem& cell) const;
+    void setApplicationScope(ApplicationKey key, const QString& path);
+    void setDestinationScope(DestinationKey key);
     void scopeActivityToApplication(ApplicationKey key, const QString& path);
     void scopeActivityToDestination(DestinationKey key);
 
@@ -108,6 +118,7 @@ private:
     std::map<RuleListSource, std::set<std::uint64_t>> listSourceRules_;
     std::optional<RuleListSource> scopedListSource_;
     bool listSourcesLimited_ = false;
+    std::function<void()> closed_;
     QThread* exportWorker_ = nullptr;
     QAction* keepActivity_;
     bool historyFailed_ = false;
@@ -134,11 +145,13 @@ private:
     QComboBox* hostFilter_;
     QTimer* activityTimeRefresh_;
     ActivityTrend* activityTrend_;
+    QTreeWidget* activityGroups_;
     QTableWidget* activity_;
     QPlainTextEdit* activityDetails_;
     QLabel* activityResults_;
     QPushButton* clearActivity_;
     QPushButton* findActivityRule_;
+    QPushButton* draftActivityRule_;
     QPushButton* editActivityNote_;
     QPushButton* exportActivity_;
     QWidget* rulesPage_;

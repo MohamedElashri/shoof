@@ -39,8 +39,10 @@
 #include <QStringList>
 #include <QTabWidget>
 #include <QTableWidget>
+#include <QTextDocument>
 #include <QThread>
 #include <QTimer>
+#include <QTreeWidget>
 #include <QVBoxLayout>
 
 #include <arpa/inet.h>
@@ -57,6 +59,7 @@ namespace {
 
 constexpr int executableKeyRole = Qt::UserRole;
 constexpr int executableUidRole = Qt::UserRole + 1;
+constexpr int groupObservationRole = Qt::UserRole + 2;
 constexpr int destinationIndexRole = Qt::UserRole;
 constexpr int sortValueRole = Qt::UserRole;
 constexpr int ruleUsesListRole = Qt::UserRole + 1;
@@ -244,7 +247,7 @@ public:
         setObjectName("activityTrend");
         setAccessibleName("Shown observations by time");
         setToolTip("Drag across the chart to select a time interval.");
-        setFixedHeight(2 * fontMetrics().height() + 22);
+        setFixedHeight(2 * fontMetrics().height() + 40);
         hide();
     }
 
@@ -398,7 +401,8 @@ private:
 
 Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> quit,
                      std::function<void()> clearActivity, std::function<void(bool)> saveActivity,
-                     SaveActivityNote saveActivityNote)
+                     SaveActivityNote saveActivityNote, std::function<void()> closed)
+    : closed_(std::move(closed))
 {
     setWindowTitle("shoof");
     resize(960, 600);
@@ -408,6 +412,9 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     keepActivity_->setCheckable(true);
     keepActivity_->setEnabled(false);
     file->addAction("&Quit", QKeySequence::Quit, this, std::move(quit));
+    auto* help = menuBar()->addMenu("&Help");
+    auto* about = help->addAction("&About Shoof", this, &Dashboard::showAbout);
+    about->setObjectName("aboutShoof");
     connect(keepActivity_, &QAction::triggered, this, [this, saveActivity = std::move(saveActivity)](bool enable) {
         keepActivity_->setChecked(!enable);
         auto* box = new QMessageBox(QMessageBox::Question,
@@ -432,22 +439,36 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     auto* layout = new QVBoxLayout(contents);
     setCentralWidget(contents);
 
-    auto* top = new QHBoxLayout;
-    status_ = new QLabel("Waiting for OpenSnitch", contents);
+    layout->setContentsMargins(16, 13, 16, 13);
+    layout->setSpacing(12);
+    auto* statusBarPanel = new QWidget(contents);
+    statusBarPanel->setObjectName("daemonStatusBar");
+    auto* top = new QHBoxLayout(statusBarPanel);
+    top->setContentsMargins(15, 11, 12, 11);
+    auto* statusText = new QVBoxLayout;
+    statusText->setSpacing(2);
+    auto* title = new QLabel("Network monitor", statusBarPanel);
+    title->setObjectName("dashboardTitle");
+    status_ = new QLabel("Waiting for OpenSnitch", statusBarPanel);
     status_->setTextFormat(Qt::PlainText);
     status_->setWordWrap(true);
-    showPrompt_ = new QPushButton("Show pending request", contents);
+    status_->setProperty("muted", true);
+    statusText->addWidget(title);
+    statusText->addWidget(status_);
+    showPrompt_ = new QPushButton("Show pending re&quest", statusBarPanel);
     showPrompt_->setEnabled(false);
     connect(showPrompt_, &QPushButton::clicked, this, std::move(showPrompt));
-    top->addWidget(status_, 1);
+    top->addLayout(statusText, 1);
     top->addWidget(showPrompt_);
-    layout->addLayout(top);
+    layout->addWidget(statusBarPanel);
 
     tabs_ = new QTabWidget(contents);
     layout->addWidget(tabs_, 1);
 
     activityPage_ = new QWidget(tabs_);
     auto* activityLayout = new QVBoxLayout(activityPage_);
+    activityLayout->setContentsMargins(2, 12, 2, 2);
+    activityLayout->setSpacing(10);
     applicationScopeBar_ = new QWidget(activityPage_);
     auto* scopeLayout = new QHBoxLayout(applicationScopeBar_);
     scopeLayout->setContentsMargins(0, 0, 0, 0);
@@ -472,31 +493,39 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     activityLayout->addWidget(destinationScopeBar_);
     destinationScopeBar_->hide();
 
-    auto* filters = new QFormLayout;
+    auto* searchFilters = new QHBoxLayout;
     executableFilter_ = new QLineEdit(activityPage_);
     destinationFilter_ = new QLineEdit(activityPage_);
     executableFilter_->setObjectName("activityExecutableFilter");
     destinationFilter_->setObjectName("activityDestinationFilter");
     executableFilter_->setClearButtonEnabled(true);
     destinationFilter_->setClearButtonEnabled(true);
-    filters->addRow("&Executable", executableFilter_);
-    filters->addRow("&Destination", destinationFilter_);
-    auto* noteFilters = new QHBoxLayout;
+    auto* executableLabel = new QLabel("&Executable", activityPage_);
+    executableLabel->setBuddy(executableFilter_);
+    searchFilters->addWidget(executableLabel);
+    searchFilters->addWidget(executableFilter_, 2);
+    auto* destinationLabel = new QLabel("&Destination", activityPage_);
+    destinationLabel->setBuddy(destinationFilter_);
+    searchFilters->addWidget(destinationLabel);
+    searchFilters->addWidget(destinationFilter_, 3);
+    auto* reportedFilters = new QHBoxLayout;
     noteFilter_ = new QLineEdit(activityPage_);
     noteFilter_->setObjectName("activityNoteFilter");
     noteFilter_->setClearButtonEnabled(true);
-    noteFilters->addWidget(noteFilter_, 1);
-    notesOnly_ = new QCheckBox("Has note", activityPage_);
-    notesOnly_->setObjectName("activityNotesOnly");
-    noteFilters->addWidget(notesOnly_);
     auto* noteFilterLabel = new QLabel("N&ote contains", activityPage_);
     noteFilterLabel->setBuddy(noteFilter_);
-    filters->addRow(noteFilterLabel, noteFilters);
+    reportedFilters->addWidget(noteFilterLabel);
+    reportedFilters->addWidget(noteFilter_, 1);
+    notesOnly_ = new QCheckBox("Has note", activityPage_);
+    notesOnly_->setObjectName("activityNotesOnly");
+    reportedFilters->addWidget(notesOnly_);
     actionFilter_ = new QComboBox(activityPage_);
     actionFilter_->setObjectName("activityActionFilter");
     actionFilter_->addItems({"All actions", "Allowed", "Denied", "Other or unavailable"});
     actionFilter_->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
-    auto* reportedFilters = new QHBoxLayout;
+    auto* actionLabel = new QLabel("Reported act&ion", activityPage_);
+    actionLabel->setBuddy(actionFilter_);
+    reportedFilters->addWidget(actionLabel);
     reportedFilters->addWidget(actionFilter_);
     auto* timeLabel = new QLabel("&Time range", activityPage_);
     timeFilter_ = new QComboBox(activityPage_);
@@ -518,12 +547,10 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     hostFilter_->addItem("All hosts");
     hostFilter_->setEnabled(false);
     hostLabel->setBuddy(hostFilter_);
-    reportedFilters->addWidget(hostLabel);
-    reportedFilters->addWidget(hostFilter_, 1);
-    auto* actionLabel = new QLabel("Reported act&ion", activityPage_);
-    actionLabel->setBuddy(actionFilter_);
-    filters->addRow(actionLabel, reportedFilters);
-    activityLayout->addLayout(filters);
+    searchFilters->addWidget(hostLabel);
+    searchFilters->addWidget(hostFilter_, 1);
+    activityLayout->addLayout(searchFilters);
+    activityLayout->addLayout(reportedFilters);
     activityTimeRefresh_ = new QTimer(this);
     activityTimeRefresh_->setInterval(std::chrono::seconds(5));
     activityTrend_ = new ActivityTrend(activityPage_, [this](const std::optional<ActivityInterval>& interval) {
@@ -543,7 +570,20 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
         refreshActivity();
     });
     activityLayout->addWidget(activityTrend_);
-    auto* activityPanels = new QSplitter(Qt::Vertical, activityPage_);
+    auto* monitorPanels = new QSplitter(Qt::Horizontal, activityPage_);
+    activityGroups_ = new QTreeWidget(monitorPanels);
+    activityGroups_->setObjectName("activityGroups");
+    activityGroups_->setAccessibleName("Activity by application and destination");
+    activityGroups_->setHeaderLabels({"Application and destination", "Events"});
+    activityGroups_->setAlternatingRowColors(true);
+    activityGroups_->setUniformRowHeights(true);
+    activityGroups_->setTextElideMode(Qt::ElideMiddle);
+    activityGroups_->header()->setStretchLastSection(false);
+    activityGroups_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+    activityGroups_->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    activityGroups_->setMinimumWidth(220);
+    activityGroups_->setToolTip("Counts include all retained OpenSnitch observations.");
+    auto* activityPanels = new QSplitter(Qt::Vertical, monitorPanels);
     activity_ = makeTable("Observed connections",
                           {"Observed at", "Executable", "Destination", "Protocol", "UID", "Action", "Note"},
                           activityPanels);
@@ -558,12 +598,16 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     activityDetails_ = new QPlainTextEdit(activityPanels);
     activityDetails_->setAccessibleName("Selected observation details");
     activityDetails_->setReadOnly(true);
+    activityDetails_->document()->setDocumentMargin(10);
     activityDetails_->setTabChangesFocus(true);
     activityDetails_->setPlaceholderText("Select an observation to inspect its details.");
     activityPanels->setChildrenCollapsible(false);
     activityPanels->setSizes({280, 180});
     activityDetails_->hide();
-    activityLayout->addWidget(activityPanels, 1);
+    monitorPanels->setChildrenCollapsible(false);
+    monitorPanels->setStretchFactor(1, 1);
+    monitorPanels->setSizes({265, 680});
+    activityLayout->addWidget(monitorPanels, 1);
     auto* activityActions = new QHBoxLayout;
     clearActivity_ = new QPushButton("Clear recent activity...", activityPage_);
     clearActivity_->setEnabled(false);
@@ -581,6 +625,10 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     findActivityRule_->setToolTip("Find the same name in the rule inventory OpenSnitch reported at connection.");
     findActivityRule_->setEnabled(false);
     activityActions->addWidget(findActivityRule_);
+    draftActivityRule_ = new QPushButton("Draft rule...", activityPage_);
+    draftActivityRule_->setObjectName("draftActivityRule");
+    draftActivityRule_->setEnabled(false);
+    activityActions->addWidget(draftActivityRule_);
     editActivityNote_ = new QPushButton("Edit &note...", activityPage_);
     editActivityNote_->setEnabled(false);
     activityActions->addWidget(editActivityNote_);
@@ -867,12 +915,18 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     });
     connect(hostFilter_, &QComboBox::currentIndexChanged, this, &Dashboard::refreshActivity);
     connect(activityTimeRefresh_, &QTimer::timeout, this, &Dashboard::refreshActivity);
+    connect(activityGroups_, &QTreeWidget::currentItemChanged, this, &Dashboard::selectActivityGroup);
     connect(activity_, &QTableWidget::itemSelectionChanged, this, &Dashboard::refreshActivitySelection);
     connect(showActivityDetails, &QPushButton::toggled, this, [this](bool show) {
         activityDetails_->setVisible(show);
         refreshActivitySelection();
     });
     connect(findActivityRule_, &QPushButton::clicked, this, &Dashboard::showActivityRule);
+    connect(draftActivityRule_, &QPushButton::clicked, this, [this] {
+        if (const auto* row = selectedActivity()) {
+            draftRule(row);
+        }
+    });
     connect(editActivityNote_, &QPushButton::clicked, this, [this, saveActivityNote = std::move(saveActivityNote)] {
         editActivityNote(saveActivityNote);
     });
@@ -911,6 +965,8 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     connect(alertSearch_, &QLineEdit::textChanged, this, &Dashboard::refreshAlertFilter);
     connect(alertSeverity_, &QComboBox::currentIndexChanged, this, &Dashboard::refreshAlertFilter);
     connect(alerts_, &QTableWidget::itemSelectionChanged, this, &Dashboard::refreshAlertDetails);
+    refreshActivityGroups();
+    syncActivityGroupSelection();
 }
 
 void Dashboard::setStatus(const QString& status)
@@ -936,7 +992,87 @@ void Dashboard::setActivity(const std::vector<ActivityRow>& activity)
     refreshApplications();
     refreshDestinations();
     refreshReportedHosts();
+    refreshActivityGroups();
     refreshActivity();
+}
+
+void Dashboard::inspectApplication(const std::string& path, std::uint32_t uid)
+{
+    scopeActivityToApplication({path, uid}, QString::fromStdString(path));
+    present();
+}
+
+void Dashboard::present()
+{
+    setWindowState(windowState() & ~Qt::WindowMinimized);
+    show();
+    raise();
+    activateWindow();
+}
+
+void Dashboard::showAbout()
+{
+    if (!isVisible() || isMinimized()) {
+        present();
+    }
+
+    auto* dialog = findChild<QDialog*>("aboutShoofDialog", Qt::FindDirectChildrenOnly);
+    if (!dialog) {
+        dialog = new QDialog(this);
+        dialog->setObjectName("aboutShoofDialog");
+        dialog->setWindowTitle("About Shoof");
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        auto* layout = new QVBoxLayout(dialog);
+        layout->setContentsMargins(22, 20, 22, 20);
+        layout->setSpacing(12);
+        auto* header = new QHBoxLayout;
+        if (!windowIcon().isNull()) {
+            auto* icon = new QLabel(dialog);
+            icon->setPixmap(windowIcon().pixmap(QSize(48, 48), devicePixelRatioF()));
+            header->addWidget(icon);
+        }
+        auto* title = new QVBoxLayout;
+        title->setSpacing(2);
+        auto* name = new QLabel("Shoof", dialog);
+        auto font = name->font();
+        font.setBold(true);
+        if (font.pointSizeF() > 0) {
+            font.setPointSizeF(font.pointSizeF() + 7);
+        }
+        name->setFont(font);
+        title->addWidget(name);
+        auto* version = new QLabel(QString("Version %1").arg(QCoreApplication::applicationVersion()), dialog);
+        version->setObjectName("aboutShoofVersion");
+        version->setTextFormat(Qt::PlainText);
+        version->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+        version->setProperty("muted", true);
+        title->addWidget(version);
+        header->addLayout(title, 1);
+        layout->addLayout(header);
+
+        auto* description = new QLabel("A native Linux frontend for OpenSnitch.\n"
+                                      "Shoof means \"look!\" in Egyptian Arabic.", dialog);
+        description->setTextFormat(Qt::PlainText);
+        layout->addWidget(description);
+        auto* links = new QLabel(
+            "<a href=\"https://github.com/MohamedElashri/shoof\">Project on GitHub</a>"
+            " &nbsp; <a href=\"https://github.com/MohamedElashri/shoof/releases\">Releases</a>"
+            " &nbsp; <a href=\"https://github.com/MohamedElashri/shoof/issues\">Report an issue</a>"
+            "<br><a href=\"https://github.com/evilsocket/opensnitch\">OpenSnitch</a>"
+            " &nbsp; <a href=\"https://github.com/MohamedElashri/shoof/blob/main/LICENSE\">GPL-3.0-or-later</a>",
+            dialog);
+        links->setObjectName("aboutShoofLinks");
+        links->setTextFormat(Qt::RichText);
+        links->setTextInteractionFlags(Qt::TextBrowserInteraction);
+        links->setOpenExternalLinks(true);
+        layout->addWidget(links);
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, dialog);
+        connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+        layout->addWidget(buttons);
+    }
+    dialog->showNormal();
+    dialog->raise();
+    dialog->activateWindow();
 }
 
 void Dashboard::setHistoryOptions(bool enabled, bool available, bool failed)
@@ -1317,8 +1453,10 @@ void Dashboard::refreshSystemFirewallRules()
 
 void Dashboard::closeEvent(QCloseEvent* event)
 {
-    event->ignore();
-    showMinimized();
+    QMainWindow::closeEvent(event);
+    if (event->isAccepted() && closed_) {
+        closed_();
+    }
 }
 
 bool Dashboard::eventFilter(QObject* watched, QEvent* event)
@@ -1511,20 +1649,30 @@ void Dashboard::showDestinationActivity(int row)
 void Dashboard::scopeActivityToApplication(ApplicationKey key, const QString& path)
 {
     clearDestinationScope();
+    setApplicationScope(std::move(key), path);
+    showScopedActivity();
+}
+
+void Dashboard::setApplicationScope(ApplicationKey key, const QString& path)
+{
     applicationScope_->setText(QString("%1 (UID %2)").arg(path, displayUid(key.second)));
     scopedApplication_ = std::move(key);
     applicationScopeBar_->show();
-    showScopedActivity();
 }
 
 void Dashboard::scopeActivityToDestination(DestinationKey key)
 {
     clearApplicationScope();
+    setDestinationScope(std::move(key));
+    showScopedActivity();
+}
+
+void Dashboard::setDestinationScope(DestinationKey key)
+{
     destinationScope_->setText(QString("%1 (%2)").arg(endpointAddress(key.address, key.port),
                                                        QString::fromStdString(key.protocol)));
     scopedDestination_ = std::move(key);
     destinationScopeBar_->show();
-    showScopedActivity();
 }
 
 void Dashboard::showScopedActivity()
@@ -1574,8 +1722,117 @@ void Dashboard::clearDestinationScope()
     destinationScopeBar_->hide();
 }
 
+void Dashboard::refreshActivityGroups()
+{
+    struct Group {
+        std::size_t firstRow;
+        int count = 0;
+    };
+    struct Application {
+        Group observations;
+        std::map<DestinationKey, Group> destinations;
+    };
+    std::map<ApplicationKey, Application> applications;
+    for (std::size_t index = 0; index < activityRows_.size(); ++index) {
+        const auto& row = activityRows_[index];
+        if (row.executableKey.empty()) {
+            continue;
+        }
+        auto& application = applications.try_emplace({row.executableKey, row.uid}, Group {index}).first->second;
+        ++application.observations.count;
+        if (hasDestinationIdentity(row)) {
+            auto& destination = application.destinations.try_emplace(
+                DestinationKey {row.address, row.port, row.protocol}, Group {index}).first->second;
+            ++destination.count;
+        }
+    }
+
+    std::set<ApplicationKey> expanded;
+    for (int index = 1; index < activityGroups_->topLevelItemCount(); ++index) {
+        const auto* item = activityGroups_->topLevelItem(index);
+        if (item->isExpanded()) {
+            expanded.emplace(item->data(0, executableKeyRole).toByteArray().toStdString(),
+                             item->data(0, executableUidRole).toUInt());
+        }
+    }
+    const auto scroll = activityGroups_->verticalScrollBar()->value();
+    const QSignalBlocker block(activityGroups_);
+    activityGroups_->clear();
+    new QTreeWidgetItem(activityGroups_, {"All activity", QString::number(activityRows_.size())});
+    for (const auto& [key, application] : applications) {
+        const auto& row = activityRows_[application.observations.firstRow];
+        const auto path = QString::fromStdString(row.executable);
+        const auto filename = path.section('/', -1);
+        auto* app = new QTreeWidgetItem(activityGroups_,
+            {QString("%1 (UID %2)").arg(filename.isEmpty() ? path : filename, displayUid(row.uid)),
+             QString::number(application.observations.count)});
+        app->setToolTip(0, QString("<qt>%1</qt>").arg(path.toHtmlEscaped()));
+        app->setData(0, executableKeyRole, QByteArray::fromStdString(key.first));
+        app->setData(0, executableUidRole, key.second);
+        app->setData(0, groupObservationRole, static_cast<qulonglong>(application.observations.firstRow));
+        for (const auto& [key, group] : application.destinations) {
+            auto* endpoint = new QTreeWidgetItem(app,
+                {QString("%1 (%2)").arg(endpointAddress(key.address, key.port),
+                                       QString::fromStdString(key.protocol)), QString::number(group.count)});
+            endpoint->setData(0, groupObservationRole, static_cast<qulonglong>(group.firstRow));
+        }
+        app->setExpanded(expanded.contains(key));
+    }
+    activityGroups_->verticalScrollBar()->setValue(scroll);
+}
+
+void Dashboard::selectActivityGroup(QTreeWidgetItem* item)
+{
+    if (!item) {
+        return;
+    }
+    clearApplicationScope();
+    clearDestinationScope();
+    const auto index = item->data(0, groupObservationRole);
+    if (index.isValid()) {
+        const auto& row = activityRows_[index.toULongLong()];
+        setApplicationScope({row.executableKey, row.uid}, QString::fromStdString(row.executable));
+        if (item->parent()) {
+            setDestinationScope({row.address, row.port, row.protocol});
+        }
+    }
+    refreshActivity();
+}
+
+void Dashboard::syncActivityGroupSelection()
+{
+    const QSignalBlocker block(activityGroups_);
+    if (!scopedApplication_) {
+        activityGroups_->setCurrentItem(scopedDestination_ ? nullptr : activityGroups_->topLevelItem(0));
+        return;
+    }
+    for (int index = 1; index < activityGroups_->topLevelItemCount(); ++index) {
+        auto* app = activityGroups_->topLevelItem(index);
+        if (app->data(0, executableKeyRole).toByteArray().toStdString() != scopedApplication_->first ||
+            app->data(0, executableUidRole).toUInt() != scopedApplication_->second) {
+            continue;
+        }
+        if (!scopedDestination_) {
+            activityGroups_->setCurrentItem(app);
+            return;
+        }
+        for (int child = 0; child < app->childCount(); ++child) {
+            auto* endpoint = app->child(child);
+            const auto& row = activityRows_[endpoint->data(0, groupObservationRole).toULongLong()];
+            if (row.address == scopedDestination_->address && row.port == scopedDestination_->port &&
+                row.protocol == scopedDestination_->protocol) {
+                activityGroups_->setCurrentItem(endpoint);
+                return;
+            }
+        }
+        break;
+    }
+    activityGroups_->setCurrentItem(nullptr);
+}
+
 void Dashboard::refreshActivity()
 {
+    syncActivityGroupSelection();
     const auto* selected = activity_->item(activity_->currentRow(), 0);
     const auto selectedId = selected && selected->isSelected() ? selected->data(Qt::UserRole)
                                                                : QVariant();
@@ -1607,6 +1864,9 @@ void Dashboard::refreshActivity()
     timestamps.reserve(activityRows_.size());
     int rowIndex = 0;
     int selectedRow = -1;
+    const bool dark = palette().color(QPalette::Base).lightness() < 128;
+    const QColor allowed(dark ? "#bac9ff" : "#334c96");
+    const QColor denied(dark ? "#ffc0d0" : "#982f4c");
     for (std::size_t index = 0; index < activityRows_.size(); ++index) {
         const auto& row = activityRows_[index];
         if (!matchesReportedAction(action, row.action) || (!host.empty() && row.host != host) ||
@@ -1640,7 +1900,13 @@ void Dashboard::refreshActivity()
         item(activity_, rowIndex, 2, endpoint);
         item(activity_, rowIndex, 3, QString::fromStdString(row.protocol));
         item(activity_, rowIndex, 4, displayUid(row.uid));
-        item(activity_, rowIndex, 5, QString::fromStdString(row.action));
+        auto* verdict = item(activity_, rowIndex, 5, QString::fromStdString(row.action));
+        if (row.action == "allow" || row.action == "deny") {
+            auto font = verdict->font();
+            font.setBold(true);
+            verdict->setFont(font);
+            verdict->setForeground(row.action == "allow" ? allowed : denied);
+        }
         item(activity_, rowIndex, 6, note);
         if (selectedId.isValid() && selectedId == id) {
             selectedRow = rowIndex;
@@ -1738,6 +2004,7 @@ void Dashboard::refreshActivitySelection()
 {
     const auto* row = selectedActivity();
     editActivityNote_->setEnabled(row != nullptr);
+    draftActivityRule_->setEnabled(row != nullptr);
     findActivityRule_->setEnabled(row && currentRuleRow(*row) >= 0);
     if (!row || activityDetails_->isHidden()) {
         activityDetails_->clear();

@@ -27,6 +27,7 @@
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QThread>
+#include <QTreeWidget>
 
 #include <algorithm>
 #include <chrono>
@@ -440,6 +441,104 @@ void exerciseDestinations(Dashboard& dashboard)
             "An empty snapshot left old destination rows or scope");
     dashboard.setActivity({observations.front()});
     require(activity->rowCount() == 1, "A cleared destination scope hid new observations");
+}
+
+void exerciseActivityGroups(Dashboard& dashboard)
+{
+    auto* tabs = dashboard.findChild<QTabWidget*>();
+    auto* page = tabs->widget(tabIndex(*tabs, "&Activity"));
+    auto* groups = page->findChild<QTreeWidget*>("activityGroups");
+    auto* activity = page->findChild<QTableWidget*>();
+    auto* verdict = page->findChild<QComboBox*>("activityActionFilter");
+    auto* findRule = page->findChild<QPushButton*>("findActivityRule");
+    auto* draft = page->findChild<QPushButton*>("draftActivityRule");
+    require(groups && activity && verdict && findRule && draft, "Expected activity navigation and event actions");
+
+    dashboard.setActivity({});
+    dashboard.setRules({{"observed-denial", "deny", "always", "", "Enabled", 1, false, {}, {}, false, "observed-denial"}});
+    std::vector<ActivityRow> observations {
+        {71, 1, "/reported/client", "192.0.2.1", "", "tcp", "deny", 443, 1000, "/a/client", "", "observed-denial"},
+        {72, 2, "/reported/client", "192.0.2.1", "", "tcp", "allow", 443, 1000, "/b/client"},
+        {73, 3, "/reported/client", "192.0.2.1", "", "tcp", "allow", 443, 1001, "/a/client"},
+        {74, 4, "/reported/client", "192.0.2.1", "", "udp", "allow", 443, 1000, "/a/client"},
+        {75, 5, "", "192.0.2.1", "", "tcp", "allow", 443, 1000, ""},
+    };
+    dashboard.setActivity(observations);
+    require(groups->topLevelItemCount() == 4 && activity->rowCount() == 5,
+            "The navigator merged different applications or hid unattributed activity");
+    auto* app = groups->topLevelItem(1);
+    require(app->childCount() == 2 && app->text(1) == "2",
+            "The application did not group its observations by destination and protocol");
+    app->setExpanded(true);
+    verdict->setCurrentText("Denied");
+    groups->setCurrentItem(app->child(0));
+    require(verdict->currentText() == "Denied" && activity->rowCount() == 1 && cell(*activity, 0, 5) == "deny",
+            "Selecting a destination changed the verdict filter or lost its event");
+    verdict->setCurrentIndex(0);
+    require(activity->rowCount() == 1, "The selected endpoint included another application, UID, or protocol");
+    activity->setCurrentCell(0, 0);
+    require(findRule->isEnabled(), "A scoped event could not open its reported rule");
+    require(draft->isEnabled(), "A scoped event could not open the draft editor");
+    draft->click();
+    auto* editor = dashboard.findChild<QDialog*>("ruleDraftDialog");
+    require(editor && editor->isVisible(), "The activity draft action did not open the editor");
+    editor->reject();
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    observations.insert(observations.begin(),
+                        {76, 6, "/reported/client", "192.0.2.1", "", "tcp", "allow", 443, 1000, "/a/client"});
+    dashboard.setActivity(observations);
+    app = groups->topLevelItem(1);
+    require(app->isExpanded() && groups->currentItem() == app->child(0) && app->child(0)->text(1) == "2" &&
+                activity->rowCount() == 2 && activity->currentRow() == 1 && findRule->isEnabled(),
+            "Refreshing activity lost a branch, endpoint selection, or the selected event");
+    findRule->click();
+    require(tabs->currentIndex() == tabIndex(*tabs, "&Rules"), "The scoped event did not open its reported rule");
+
+    dashboard.inspectApplication("/b/client", 1000);
+    require(tabs->currentWidget() == page && groups->currentItem() == groups->topLevelItem(3) &&
+                activity->rowCount() == 1 && cell(*activity, 0, 5) == "allow",
+            "Opening application activity from a prompt retained another scope or matched a display label");
+    groups->setCurrentItem(groups->topLevelItem(0));
+    require(activity->rowCount() == 6, "All activity did not include unattributed observations");
+    dashboard.setActivity({});
+    require(groups->topLevelItemCount() == 1 && activity->rowCount() == 0 && !findRule->isEnabled() &&
+                !draft->isEnabled(), "Clearing activity left a group or a rule action behind");
+}
+
+void exerciseDashboardClose()
+{
+    int closed = 0;
+    Dashboard dashboard([] {}, [] {}, [] {}, [](bool) {}, [](auto, auto) { return true; }, [&] { ++closed; });
+    dashboard.show();
+    require(dashboard.close() && dashboard.isHidden() && !dashboard.isMinimized() && closed == 1,
+            "The close button did not hide the dashboard and notify the application");
+    dashboard.present();
+    require(dashboard.isVisible() && !dashboard.isMinimized() && closed == 1,
+            "Presenting the dashboard did not reopen the same window");
+}
+
+void exerciseAbout(Dashboard& dashboard)
+{
+    QCoreApplication::setApplicationVersion("2.3.4~rc2");
+    auto* about = dashboard.findChild<QAction*>("aboutShoof");
+    require(about, "The dashboard did not offer About Shoof");
+    about->trigger();
+    auto* dialog = dashboard.findChild<QDialog*>("aboutShoofDialog");
+    require(dialog && dialog->isVisible(), "About Shoof did not open");
+    auto* version = dialog->findChild<QLabel*>("aboutShoofVersion");
+    auto* links = dialog->findChild<QLabel*>("aboutShoofLinks");
+    require(version && version->text() == "Version 2.3.4~rc2", "About did not show the full application version");
+    require(links && links->openExternalLinks() && links->text().contains("shoof/releases") &&
+                links->text().contains("shoof/issues") && links->text().contains("GPL-3.0-or-later"),
+            "About did not provide release, issue and license links");
+    about->trigger();
+    require(dashboard.findChildren<QDialog*>("aboutShoofDialog").size() == 1,
+            "Opening About again duplicated the dialog");
+    auto* buttons = dialog->findChild<QDialogButtonBox*>();
+    require(buttons && buttons->button(QDialogButtonBox::Close), "About did not provide a Close button");
+    buttons->button(QDialogButtonBox::Close)->click();
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    require(!dashboard.findChild<QDialog*>("aboutShoofDialog"), "Closing About left a stale dialog");
 }
 
 void exerciseActivityScopeMenu(Dashboard& dashboard)
@@ -1419,6 +1518,9 @@ int main(int argc, char* argv[])
     try {
         exercise(dashboard, clearRequests);
         exerciseDestinations(dashboard);
+        exerciseActivityGroups(dashboard);
+        exerciseDashboardClose();
+        exerciseAbout(dashboard);
         exerciseActivityScopeMenu(dashboard);
         exerciseActivityTimeAndHost(dashboard);
         exerciseSummarySorting(dashboard);

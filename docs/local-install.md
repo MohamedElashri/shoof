@@ -19,6 +19,14 @@ To upgrade, run the installer matching the newer package, then quit and reopen s
 
 On Ubuntu's 1.5.8.1 build, a denied TCP connection can prompt again on a retry after Deny Once. That build provides connection activity and rules. Alerts and the structured system firewall view require a newer daemon.
 
+## Connection prompts
+
+OpenSnitch asks Shoof about intercepted connections that have no matching rule. Check **Activity** for the reported action and rule. If a request is already open and you switch windows, use **Show pending request** in Shoof to return to it. [OpenSnitch getting started](https://github.com/evilsocket/opensnitch/wiki/Getting-started)
+
+Shoof requests foreground placement for new prompts. On Wayland, the compositor controls placement and focus. If a prompt stays in the background, Shoof sends a desktop notification that can reopen it. The notification omits connection details.
+
+On desktops with a system tray, Shoof starts in the panel at login. Closing the dashboard keeps prompts available. Open the panel menu to show the dashboard, review a pending request, or quit Shoof. On desktops without a tray, Shoof opens the dashboard at login and closing it quits the app.
+
 ## Manual setup
 
 For stock OpenSnitch 1.8.0, record the current `Server.Address`. With shoof running, set it to `unix:///run/user/<uid>/shoof/osui.sock` in the daemon's configuration, using your desktop UID. Use the actual runtime path if it differs. This setup uses simple local authentication. Keep the existing GUI available while verifying the switch. Restore the original address to return to it. [OpenSnitch configuration](https://github.com/evilsocket/opensnitch/wiki/Configurations)

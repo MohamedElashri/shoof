@@ -3,7 +3,7 @@ project(shoof LANGUAGES CXX)
 
 option(SHOOF_NOBLE_DEB "Build an Ubuntu 24.04 amd64 DEB" OFF)
 option(SHOOF_FEDORA_RPM "Build a Fedora 44 x86_64 RPM" OFF)
-set(SHOOF_PACKAGE_VERSION "0.1.1" CACHE STRING "Version for native packages")
+set(SHOOF_PACKAGE_VERSION "0.1.2" CACHE STRING "Version for native packages")
 if(SHOOF_NOBLE_DEB AND SHOOF_FEDORA_RPM)
     message(FATAL_ERROR "Select one package format per build")
 endif()
@@ -12,7 +12,7 @@ if((SHOOF_NOBLE_DEB OR SHOOF_FEDORA_RPM) AND
     message(FATAL_ERROR "Set SHOOF_PACKAGE_VERSION to a release or release candidate version")
 endif()
 
-find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets)
+find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets DBus)
 if(SHOOF_FEDORA_RPM)
     find_package(Protobuf 3.19.6 REQUIRED)
 else()
@@ -88,10 +88,13 @@ target_link_libraries(shoof_history PUBLIC Qt6::Core PRIVATE SQLite::SQLite3)
 
 set(shoof_dashboard_sources
     src/dashboard.cpp src/activity_export_file.cpp src/rule_draft.cpp src/blocklist_draft.cpp)
-add_executable(shoof src/main.cpp src/local_socket.cpp ${shoof_dashboard_sources})
+add_executable(shoof src/main.cpp src/appearance.cpp src/local_socket.cpp src/prompt_notification.cpp
+    src/prompt_notification.h ${shoof_dashboard_sources})
+set_target_properties(shoof PROPERTIES AUTOMOC ON)
 target_compile_features(shoof PRIVATE cxx_std_20)
+target_compile_definitions(shoof PRIVATE SHOOF_VERSION="${SHOOF_PACKAGE_VERSION}")
 target_compile_options(shoof PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(shoof PRIVATE Qt6::Widgets shoof_service shoof_history)
+target_link_libraries(shoof PRIVATE Qt6::Widgets Qt6::DBus shoof_service shoof_history)
 
 include(CTest)
 if(BUILD_TESTING)

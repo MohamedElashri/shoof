@@ -1,22 +1,29 @@
 #include "activity_history.h"
+#include "appearance.h"
 #include "dashboard.h"
 #include "local_socket.h"
 #include "legacy_ui_service.h"
+#include "prompt_notification.h"
 #include "ui_service.h"
 
 #include <QApplication>
 #include <QComboBox>
 #include <QDialog>
+#include <QFrame>
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QMenu>
 #include <QMessageBox>
+#include <QPlainTextEdit>
 #include <QPointer>
 #include <QPushButton>
 #include <QSocketNotifier>
 #include <QStandardPaths>
+#include <QSystemTrayIcon>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <QWindow>
 #include <grpcpp/resource_quota.h>
 #include <grpcpp/server_builder.h>
 #include <grpcpp/server_posix.h>
@@ -250,18 +257,57 @@ QString describeRuleMatch(const Prompt& connection, RuleScope scope)
              QString::fromStdString(connection.path));
 }
 
-int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& installerStatus)
+int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& installerStatus, bool startInTray)
 {
     app.setQuitOnLastWindowClosed(false);
     QDialog prompt;
+    prompt.setObjectName("connectionPrompt");
     prompt.setWindowTitle("shoof connection request");
-    prompt.setAttribute(Qt::WA_ShowWithoutActivating);
+    prompt.setWindowFlag(Qt::WindowStaysOnTopHint);
+    prompt.setMinimumWidth(508);
     auto* layout = new QVBoxLayout(&prompt);
-    auto* details = new QLabel(&prompt);
-    details->setTextFormat(Qt::PlainText);
-    details->setWordWrap(true);
-    details->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
-    auto* deadline = new QLabel(&prompt);
+    layout->setContentsMargins(20, 20, 20, 20);
+    layout->setSpacing(13);
+    auto* summary = new QFrame(&prompt);
+    summary->setObjectName("connectionSummary");
+    auto* summaryLayout = new QVBoxLayout(summary);
+    summaryLayout->setContentsMargins(16, 13, 16, 13);
+    summaryLayout->setSpacing(4);
+    auto* application = new QLabel(summary);
+    application->setTextFormat(Qt::PlainText);
+    auto heading = application->font();
+    heading.setBold(true);
+    heading.setPointSizeF(std::max(heading.pointSizeF(), 10.0) + 10);
+    application->setFont(heading);
+    auto* executablePath = new QLabel(summary);
+    executablePath->setTextFormat(Qt::PlainText);
+    executablePath->setProperty("muted", true);
+    auto* destination = new QLabel(summary);
+    destination->setTextFormat(Qt::PlainText);
+    destination->setWordWrap(true);
+    auto* deadline = new QLabel(summary);
+    deadline->setProperty("muted", true);
+    summaryLayout->addWidget(application);
+    summaryLayout->addWidget(destination);
+    summaryLayout->addWidget(executablePath);
+    summaryLayout->addSpacing(4);
+    summaryLayout->addWidget(deadline);
+    auto* showDetails = new QPushButton("Show connection deta&ils", &prompt);
+    showDetails->setCheckable(true);
+    showDetails->setAutoDefault(false);
+    auto* viewActivity = new QPushButton("View application acti&vity", &prompt);
+    viewActivity->setAutoDefault(false);
+    auto* details = new QPlainTextEdit(&prompt);
+    details->setAccessibleName("Connection details");
+    details->setReadOnly(true);
+    details->setTabChangesFocus(true);
+    details->setFixedHeight(details->fontMetrics().lineSpacing() * 7 + 16);
+    details->hide();
+    QObject::connect(showDetails, &QPushButton::toggled, &prompt, [=, &prompt](bool shown) {
+        showDetails->setText(shown ? "Hide connection deta&ils" : "Show connection deta&ils");
+        details->setVisible(shown);
+        prompt.adjustSize();
+    });
     auto* duration = new QComboBox(&prompt);
     duration->addItem("Once", static_cast<int>(Duration::Once));
     duration->addItem("5 minutes", static_cast<int>(Duration::FiveMinutes));
@@ -270,31 +316,65 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
     duration->addItem("Permanent", static_cast<int>(Duration::Permanent));
     auto* scope = new QComboBox(&prompt);
     auto* ruleOptions = new QFormLayout;
+    ruleOptions->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    ruleOptions->setVerticalSpacing(8);
     ruleOptions->addRow("Rule &duration", duration);
     ruleOptions->addRow("Rule &scope", scope);
     auto* buttons = new QHBoxLayout;
     auto* deny = new QPushButton("Deny once", &prompt);
     auto* allow = new QPushButton("Allow once", &prompt);
+    deny->setProperty("decision", "deny");
+    allow->setProperty("decision", "allow");
     deny->setAutoDefault(false);
     allow->setAutoDefault(false);
-    buttons->addWidget(deny);
-    buttons->addWidget(allow);
-    layout->addWidget(details);
-    layout->addWidget(deadline);
+    buttons->addWidget(deny, 1);
+    buttons->addWidget(allow, 1);
+    layout->addWidget(summary);
     layout->addLayout(ruleOptions);
+    auto* inspection = new QHBoxLayout;
+    inspection->addWidget(showDetails);
+    inspection->addWidget(viewActivity);
+    inspection->addStretch();
+    layout->addLayout(inspection);
+    layout->addWidget(details);
     layout->addLayout(buttons);
-    prompt.resize(520, 200);
 
     ActivityHistory history(QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation));
     UiService::RuleRequests ruleRequests;
     std::unique_ptr<DaemonSession> session;
     std::optional<DaemonPeer> pendingPeer;
     std::chrono::steady_clock::time_point verificationDeadline;
-    Dashboard dashboard([&] {
+    const auto showPrompt = [&] {
         prompt.showNormal();
         prompt.raise();
         prompt.activateWindow();
-    }, [&] { app.exit(EXIT_SUCCESS); }, [&] {
+    };
+    std::optional<Prompt> displayed;
+    const bool wayland = app.platformName().startsWith("wayland");
+    PromptNotification notification([&](const QString& token) {
+        if (!displayed) {
+            return;
+        }
+        showPrompt();
+        if (wayland && !token.isEmpty() && prompt.windowHandle()) {
+            const auto previous = qgetenv("XDG_ACTIVATION_TOKEN");
+            qputenv("XDG_ACTIVATION_TOKEN", token.toUtf8());
+            prompt.windowHandle()->requestActivate();
+            if (previous.isNull()) {
+                qunsetenv("XDG_ACTIVATION_TOKEN");
+            } else {
+                qputenv("XDG_ACTIVATION_TOKEN", previous);
+            }
+        }
+    });
+    const auto openPendingRequest = [&] {
+        if (displayed) {
+            notification.clear();
+            showPrompt();
+        }
+    };
+    const auto quit = [&] { app.exit(EXIT_SUCCESS); };
+    Dashboard dashboard(openPendingRequest, quit, [&] {
         if (session) {
             session->service.clearActivity();
         }
@@ -303,10 +383,50 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
         history.setEnabled(enabled);
     }, [&](std::uint64_t id, std::string note) {
         return history.setNote(id, std::move(note));
+    }, [&] {
+        if (!QSystemTrayIcon::isSystemTrayAvailable()) {
+            quit();
+        }
     });
 
-    std::optional<Prompt> displayed;
+    QMenu trayMenu;
+    auto* trayStatus = trayMenu.addAction("Waiting for OpenSnitch");
+    trayStatus->setEnabled(false);
+    auto* openDashboard = trayMenu.addAction("Open Shoof", &dashboard, &Dashboard::present);
+    trayMenu.setDefaultAction(openDashboard);
+    auto* openRequest = trayMenu.addAction("Show pending request", &dashboard, openPendingRequest);
+    openRequest->setEnabled(false);
+    trayMenu.addSeparator();
+    trayMenu.addAction("About Shoof", &dashboard, &Dashboard::showAbout);
+    trayMenu.addAction("Quit Shoof", &app, quit);
+    const auto idleIcon = app.windowIcon();
+    const auto pendingIcon = shoofIcon(true);
+    QSystemTrayIcon tray(idleIcon);
+    tray.setContextMenu(&trayMenu);
+    tray.setToolTip("Shoof");
+    tray.show();
+    QObject::connect(&tray, &QSystemTrayIcon::activated, &dashboard, [&](auto reason) {
+        if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) {
+            dashboard.present();
+        }
+    });
+    QTimer trayCheck;
+    trayCheck.setInterval(1500);
+    QObject::connect(&trayCheck, &QTimer::timeout, &dashboard, [&] {
+        if (dashboard.isHidden() && !QSystemTrayIcon::isSystemTrayAvailable()) {
+            dashboard.show();
+        }
+    });
+    trayCheck.start();
+
     QPointer<QMessageBox> confirmation;
+    QObject::connect(viewActivity, &QPushButton::clicked, &prompt, [&] {
+        if (displayed && !confirmation) {
+            notification.clear();
+            prompt.hide();
+            dashboard.inspectApplication(displayed->path, displayed->uid);
+        }
+    });
     std::shared_ptr<const std::vector<ActivityRow>> shownActivity;
     std::shared_ptr<const std::vector<AlertRow>> shownAlerts;
     std::shared_ptr<const std::vector<RuleRow>> shownRules;
@@ -328,6 +448,7 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
     const auto submit = [&](uint64_t id, Decision decision, Duration selected, RuleScope matchScope) {
         if (session && displayed && displayed->id == id && !session->disconnected()) {
             session->service.decide(id, decision, selected, matchScope);
+            notification.clear();
             allow->setEnabled(false);
             deny->setEnabled(false);
             prompt.hide();
@@ -379,13 +500,14 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
         }
     };
     QObject::connect(scope, &QComboBox::currentIndexChanged, &prompt, updateButtons);
-    const auto updateScope = [=] {
+    const auto updateScope = [=, &prompt] {
         const bool canSetScope = duration->isEnabled() && selectedDuration() != Duration::Once;
         if (!canSetScope) {
             scope->setCurrentIndex(0);
         }
-        scope->setEnabled(canSetScope);
+        ruleOptions->setRowVisible(scope, canSetScope);
         updateButtons();
+        prompt.adjustSize();
     };
     QObject::connect(duration, &QComboBox::currentIndexChanged, &prompt, updateScope);
     QObject::connect(allow, &QPushButton::clicked, &prompt, [&] { decide(Decision::Allow); });
@@ -459,9 +581,14 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
             status += " | Saved activity error";
         }
         dashboard.setStatus(status);
+        if (trayStatus->text() != status) {
+            trayStatus->setText(status);
+            tray.setToolTip(QString("Shoof\n%1").arg(status));
+        }
 
         const auto next = state.ready ? state.prompt : std::nullopt;
         if (next.has_value() != displayed.has_value() || (next && next->id != displayed->id)) {
+            notification.clear();
             if (confirmation) {
                 confirmation->reject();
             }
@@ -469,6 +596,14 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
             deny->setEnabled(false);
             displayed = next;
             if (displayed) {
+                const auto path = QString::fromStdString(displayed->path);
+                const auto executable = path.section('/', -1);
+                application->setText(application->fontMetrics().elidedText(
+                    executable.isEmpty() ? path : executable, Qt::ElideMiddle, 400));
+                executablePath->setText(executablePath->fontMetrics().elidedText(path, Qt::ElideMiddle, 400));
+                const auto target = displayed->host.empty() ? displayed->address : displayed->host;
+                destination->setText(QString("Connecting to %1 on port %2")
+                                         .arg(QString::fromStdString(target), QString::number(displayed->port)));
                 auto connectionDetails = describeRuleMatch(*displayed, RuleScope::ExactConnection);
                 scope->clear();
                 scope->addItem("This address and port", static_cast<int>(RuleScope::ExactConnection));
@@ -478,24 +613,42 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
                 }
                 scope->addItem("Any destination", static_cast<int>(RuleScope::AnyDestination));
                 scope->setCurrentIndex(0);
-                details->setText(connectionDetails);
-                duration->setCurrentIndex(0);
-                duration->setEnabled(displayed->uid != std::numeric_limits<uint32_t>::max());
+                details->setPlainText(connectionDetails);
+                showDetails->setChecked(false);
+                const bool canCreateRule = displayed->uid != std::numeric_limits<uint32_t>::max();
+                const auto initialDuration = canCreateRule ? Duration::UntilRestart : Duration::Once;
+                duration->setCurrentIndex(duration->findData(static_cast<int>(initialDuration)));
+                duration->setEnabled(canCreateRule);
                 updateScope();
                 allow->setEnabled(true);
                 deny->setEnabled(true);
-                details->setFocus();
-                prompt.show();
+                prompt.adjustSize();
+                showDetails->setFocus();
+                showPrompt();
+                if (wayland) {
+                    QTimer::singleShot(300, &prompt, [&, id = displayed->id] {
+                        if (!displayed || displayed->id != id || !prompt.isVisible() || prompt.isActiveWindow()) {
+                            return;
+                        }
+                        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+                            displayed->deadline - std::chrono::system_clock::now());
+                        if (remaining.count() > 0) {
+                            notification.show(static_cast<int>(std::min<int64_t>(remaining.count(), 120'000)));
+                        }
+                    });
+                }
             } else {
                 prompt.hide();
                 details->clear();
             }
             dashboard.setPromptAvailable(displayed.has_value());
+            openRequest->setEnabled(displayed.has_value());
+            tray.setIcon(displayed ? pendingIcon : idleIcon);
         }
         if (displayed) {
             const auto remaining = std::chrono::ceil<std::chrono::seconds>(
                 displayed->deadline - std::chrono::system_clock::now());
-            deadline->setText(QString("Daemon request expires in %1 s")
+            deadline->setText(QString("Time to decide: %1 s")
                                   .arg(std::max<int64_t>(0, remaining.count())));
         }
 
@@ -513,7 +666,9 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
     });
 
     updates.start();
-    dashboard.show();
+    if (!startInTray || !QSystemTrayIcon::isSystemTrayAvailable()) {
+        dashboard.show();
+    }
     reportInstallerStatus(installerStatus, 'L');
     const auto result = app.exec();
     if (confirmation) {
@@ -560,10 +715,14 @@ int main(int argc, char** argv)
         const auto* runtimeDirectory = std::getenv("XDG_RUNTIME_DIR");
         LocalSocket listener(runtimeDirectory ? runtimeDirectory : "");
         QApplication app(argc, argv);
+        app.setApplicationVersion(SHOOF_VERSION);
         app.setDesktopFileName("shoof");
+        applyAppearance(app);
+        app.setWindowIcon(shoofIcon());
         QSocketNotifier terminate(shutdown.get(), QSocketNotifier::Read);
         QObject::connect(&terminate, &QSocketNotifier::activated, &app, [&] { app.exit(EXIT_SUCCESS); });
-        return showWindows(app, listener, installerStatus);
+        const bool startInTray = options.autostartUid.has_value() && !installerStatus;
+        return showWindows(app, listener, installerStatus, startInTray);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "shoof: %s\n", error.what());
         return EXIT_FAILURE;
