@@ -36,12 +36,13 @@ public:
     }
 
     void setObservations(const std::vector<std::int64_t>& timestamps, bool limitTime,
-                         std::int64_t earliest, std::int64_t latest)
+                         std::int64_t earliest, std::int64_t latest, const QString& title = {})
     {
         // Keep the displayed observations and time scale stable while a selection is in progress.
         if (drag_) {
             return;
         }
+        if (!title.isEmpty() && title != accessibleName()) setAccessibleName(title);
         setVisible(!timestamps.empty());
         if (timestamps.empty()) {
             setAccessibleDescription({});
@@ -136,7 +137,7 @@ protected:
         const int lineHeight = fontMetrics().height();
         const QRect heading(0, 0, width(), lineHeight);
         painter.setPen(palette().color(QPalette::WindowText));
-        painter.drawText(heading, Qt::AlignLeft, accessibleName());
+        painter.drawText(heading, Qt::AlignLeft, fontMetrics().elidedText(accessibleName(), Qt::ElideRight, width()));
         const auto peak = QString("Peak %1 per interval").arg(peak_);
         if (fontMetrics().horizontalAdvance(accessibleName() + "  " + peak) <= width()) {
             painter.drawText(heading, Qt::AlignRight, peak);

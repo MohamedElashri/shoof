@@ -1,7 +1,6 @@
 #include "network_monitor.h"
 
 #include "activity_trend.h"
-#include "bandwidth_meter.h"
 #include "country_map.h"
 #include "ip_literal.h"
 #include "rule_scope.h"
@@ -24,6 +23,7 @@
 #include <QTextBrowser>
 #include <QTimer>
 #include <QTreeWidget>
+#include <QUrl>
 
 #include <limits>
 #include <set>
@@ -115,10 +115,10 @@ NetworkMonitor::NetworkMonitor(const std::vector<ActivityRow>& rows, QWidget* pa
     grouping_ = combo("monitorGrouping", "Group by", {"By app", "By destination"});
     action_ = combo("monitorAction", "Decision", {"All actions", "Allowed", "Denied", "Other"});
     period_ = combo("monitorPeriod", "Time range", {"All time", "Last 15 minutes", "Last hour", "Last 24 hours"});
-    auto* filters = new QPushButton("Filters", this);
-    filters->setObjectName("monitorFilters");
-    filters->setCheckable(true);
-    toolbar->addWidget(filters);
+    filters_ = new QPushButton("Filters", this);
+    filters_->setObjectName("monitorFilters");
+    filters_->setCheckable(true);
+    toolbar->addWidget(filters_);
     auto* inspector = new QPushButton("Inspector", this);
     inspector->setCheckable(true);
     inspector->setChecked(true);
@@ -141,7 +141,7 @@ NetworkMonitor::NetworkMonitor(const std::vector<ActivityRow>& rows, QWidget* pa
     extra->addWidget(events);
     layout->addWidget(advanced);
     advanced->hide();
-    connect(filters, &QPushButton::toggled, advanced, &QWidget::setVisible);
+    connect(filters_, &QPushButton::toggled, advanced, &QWidget::setVisible);
     connect(resetFilters, &QPushButton::clicked, this, [this] { reset(); refresh(); });
     connect(events, &QPushButton::clicked, this, [this] { emit eventsRequested(0); });
 
@@ -155,21 +155,10 @@ NetworkMonitor::NetworkMonitor(const std::vector<ActivityRow>& rows, QWidget* pa
     left->setBackgroundRole(QPalette::Window);
     auto* column = new QVBoxLayout(left);
     column->setContentsMargins(0, 0, 0, 0);
-    auto* options = new QHBoxLayout;
     total_ = new QLabel(left);
     total_->setObjectName("monitorCount");
     total_->setProperty("heading", true);
-    options->addWidget(total_, 1);
-    bandwidthButton_ = new QPushButton("Bandwidth", left);
-    bandwidthButton_->setObjectName("showBandwidth");
-    bandwidthButton_->setCheckable(true);
-    bandwidthButton_->setToolTip("System-wide rates across network interfaces");
-    mapButton_ = new QPushButton("Map", left);
-    mapButton_->setObjectName("showMap");
-    mapButton_->setCheckable(true);
-    options->addWidget(bandwidthButton_);
-    options->addWidget(mapButton_);
-    column->addLayout(options);
+    column->addWidget(total_);
     trend_ = new ActivityTrend(left, [this](const std::optional<ActivityInterval>& range) {
         if (range) {
             const QSignalBlocker block(period_);
@@ -180,42 +169,13 @@ NetworkMonitor::NetworkMonitor(const std::vector<ActivityRow>& rows, QWidget* pa
         refresh();
     });
     trend_->setObjectName("monitorTimeline");
-    trend_->setAccessibleName("Events over time");
     column->addWidget(trend_);
-    bandwidth_ = new BandwidthMeter(left);
-    column->addWidget(bandwidth_);
-    bandwidth_->hide();
-    map_ = new CountryMap(left);
-    column->addWidget(map_, 2);
-    auto* credit = new QLabel("Approximate countries  /  DB-IP Lite, Dec 2026  /  Natural Earth", left);
-    credit->setObjectName("mapCredit");
-    credit->setWordWrap(true);
-    credit->setProperty("muted", true);
-    column->addWidget(credit);
-    map_->hide();
-    credit->hide();
-    connect(mapButton_, &QPushButton::toggled, this, [=, this](bool shown) {
-        map_->setVisible(shown);
-        credit->setVisible(shown);
-        if (shown) filters->setChecked(true);
-        refresh();
-    });
-    connect(map_, &CountryMap::countrySelected, this, [=, this](const QString& code) {
-        filters->setChecked(true);
-        const int index = country_->findData(code);
-        if (index >= 0) country_->setCurrentIndex(country_->currentIndex() == index ? 0 : index);
-    });
-    connect(bandwidthButton_, &QPushButton::toggled, this, [this](bool shown) {
-        bandwidth_->setVisible(shown);
-        inspect();
-    });
-
     tree_ = new QTreeWidget(left);
     tree_->setObjectName("monitorConnections");
     tree_->setAccessibleName("Grouped connections");
     tree_->setHeaderLabels({"Application / destination", "Decision", "Events", "Last seen"});
     tree_->setMinimumHeight(tree_->header()->sizeHint().height() + 4 * tree_->fontMetrics().height() + 30);
-    tree_->setToolTip("Select a group to focus its timeline. Press Escape for all matching events.");
+    tree_->setToolTip("Select a row to focus its timeline. Press Escape for all matching events.");
     auto* clear = new QShortcut(QKeySequence(Qt::Key_Escape), tree_);
     clear->setContext(Qt::WidgetShortcut);
     connect(clear, &QShortcut::activated, this, [this] { tree_->setCurrentItem(nullptr); });
@@ -249,9 +209,11 @@ NetworkMonitor::NetworkMonitor(const std::vector<ActivityRow>& rows, QWidget* pa
     details_->document()->setDocumentMargin(15);
     details_->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
     info->addWidget(details_, 1);
-    rule_ = new QPushButton("Show reported rule", side);
-    rule_->setObjectName("monitorRule");
-    info->addWidget(rule_);
+    connect(details_, &QTextBrowser::anchorClicked, this, [this](const QUrl& link) {
+        bool valid = false;
+        const auto id = link.path().toULongLong(&valid);
+        if (link.scheme() == "reported-rule" && valid && id) emit ruleRequested(id);
+    });
     auto* actions = new QHBoxLayout;
     draft_ = new QPushButton("Draft rule...", side);
     draft_->setObjectName("monitorDraft");
@@ -273,7 +235,6 @@ NetworkMonitor::NetworkMonitor(const std::vector<ActivityRow>& rows, QWidget* pa
             if (id || button == log_) (this->*request)(id);
         });
     };
-    bindEvent(rule_, &NetworkMonitor::ruleRequested);
     bindEvent(draft_, &NetworkMonitor::draftRequested);
     bindEvent(log_, &NetworkMonitor::eventsRequested);
     connect(tree_, &QTreeWidget::itemCollapsed, this, [this](QTreeWidgetItem* group) {
@@ -286,9 +247,6 @@ NetworkMonitor::NetworkMonitor(const std::vector<ActivityRow>& rows, QWidget* pa
     for (auto* selector : {grouping_, action_, country_}) {
         connect(selector, &QComboBox::currentIndexChanged, this, &NetworkMonitor::refresh);
     }
-    connect(country_, &QComboBox::currentIndexChanged, this, [=, this] {
-        filters->setText(country_->currentIndex() ? "Filters (1)" : "Filters");
-    });
     connect(period_, &QComboBox::currentIndexChanged, this, [this](int index) {
         if (index != 4 && interval_) {
             interval_.reset();
@@ -347,6 +305,21 @@ void NetworkMonitor::filterRule(const QString& name)
 {
     reset();
     search_->setText("rule:" + name);
+}
+
+void NetworkMonitor::filterCountry(const QString& code)
+{
+    const QSignalBlocker block(country_);
+    reset();
+    int index = country_->findData(code);
+    if (index < 0) {
+        // The map includes countries outside the previously filtered results.
+        index = country_->count();
+        country_->addItem(countryName(code), code);
+    }
+    country_->setCurrentIndex(index);
+    filters_->setChecked(true);
+    refresh();
 }
 
 void NetworkMonitor::reset()
@@ -482,9 +455,7 @@ void NetworkMonitor::refresh()
         }
         country_->setCurrentIndex(country_->findData(region));
     }
-    counts.remove("ZZ");
-    if (counts.value(region) == 0) counts.remove(region);
-    map_->setCounts(counts, region);
+    filters_->setText(region.isEmpty() ? "Filters" : "Filters (1)");
     empty_->setText(rows_.empty() ? "Waiting for OpenSnitch to report connections." :
                                     "No matching connections. Try resetting the filters.");
     empty_->setVisible(visible_.empty());
@@ -518,22 +489,29 @@ void NetworkMonitor::inspect()
         if (row.action == "allow") ++allowed;
         if (deniedAction(row.action)) ++denied;
     }
-    if (bandwidthButton_->isChecked()) {
-        trend_->hide();
-    } else {
-        trend_->setObservations(times, period_->currentIndex() != 0, earliest_, latest_);
-    }
-    total_->setText(QString("%1%2 %3").arg(item ? QString("%1 of ").arg(indexes.size()) : QString())
-                        .arg(visible_.size()).arg(visible_.size() == 1 ? "event" : "events"));
+    const auto timelineTitle = !item ? "All matching events over time"
+        : item->parent() ? "Selected connection over time" : "Selected group over time";
+    trend_->setObservations(times, period_->currentIndex() != 0, earliest_, latest_, timelineTitle);
+    total_->setText(QString("%1 matching %2").arg(visible_.size()).arg(visible_.size() == 1 ? "event" : "events"));
     const auto* row = selected();
     draft_->setEnabled(row);
-    rule_->setVisible(row && rules_.contains(row->ruleName));
     log_->setEnabled(!rows_.empty());
     const auto heading = row ? target(*row) : item ? item->text(0) : QString("Connections");
     QString html = "<h3>" + heading.toHtmlEscaped() + "</h3>";
     if (row) {
         html += "<p>" + appName(*row).toHtmlEscaped() + " &nbsp; / &nbsp; " + transport(*row).toHtmlEscaped() + "</p>";
-        html += "<p><b>Latest decision</b> &nbsp; " + verdict(row->action).toHtmlEscaped() + "</p>";
+        html += "<p><b>Observed decision</b> &nbsp; " + verdict(row->action).toHtmlEscaped();
+        html += "<br><b>Reported rule</b> &nbsp; ";
+        html += row->ruleName.empty() ? QString("Unavailable") : QString::fromStdString(row->ruleName).toHtmlEscaped();
+        const auto rule = rules_.find(row->ruleName);
+        if (rule != rules_.end()) {
+            html += QString("<br><a href=\"reported-rule:%1\" style=\"color:%2\">Show reported rule</a></p>")
+                        .arg(row->id).arg(palette().link().color().name());
+            html += field("Current inventory match", rule->second);
+        } else {
+            if (!row->ruleName.empty()) html += "<br>Rule details unavailable in current inventory";
+            html += "</p>";
+        }
     }
     html += QString("<p>%1 total &nbsp; %2 allowed &nbsp; %3 denied</p>").arg(indexes.size()).arg(allowed).arg(denied);
     if (!times.empty()) {
@@ -551,8 +529,6 @@ void NetworkMonitor::inspect()
         const auto ip = QString::fromStdString(row->address);
         html += field("Application", QString::fromStdString(row->executable) + " (UID " + uid(*row) + ")");
         html += field("IP and approximate country", ip + " / " + countryName(countryCode(ip)));
-        html += field("Reported rule", QString::fromStdString(row->ruleName));
-        if (rules_.contains(row->ruleName)) html += field("Current rule", rules_.at(row->ruleName));
         if (!row->note.empty()) html += field("Note", QString::fromStdString(row->note));
         const auto address = parseIpLiteral(ip);
         if (address && validReportedHost(row->host) && !row->executableKey.empty() &&

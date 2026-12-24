@@ -38,7 +38,10 @@
 #include <QStatusBar>
 #include <QTabWidget>
 #include <QTableWidget>
+#include <QTimer>
 #include <QTemporaryDir>
+#include <QTextCursor>
+#include <QTextDocument>
 #include <QThread>
 #include <QToolTip>
 #include <QTreeWidget>
@@ -123,13 +126,49 @@ void exerciseMonitor(Dashboard& dashboard)
     auto* country = dashboard.findChild<QComboBox*>("monitorCountry");
     auto* period = dashboard.findChild<QComboBox*>("monitorPeriod");
     auto* details = dashboard.findChild<QTextBrowser*>("monitorDetails");
-    auto* rule = dashboard.findChild<QPushButton*>("monitorRule");
+    auto* timeline = dashboard.findChild<QWidget*>("monitorTimeline");
+    auto* count = dashboard.findChild<QLabel*>("monitorCount");
     auto* draft = dashboard.findChild<QPushButton*>("monitorDraft");
     auto* pending = dashboard.findChild<QPushButton*>("showPending");
     auto* views = dashboard.findChild<QPushButton*>("moreViews");
-    require(tabs && tree && search && grouping && action && country && period && details && rule && draft &&
-                pending && views && views->menu() && views->menu()->actions().size() == 7 &&
+    require(tabs && tree && search && grouping && action && country && period && details && timeline && count && draft &&
+                pending && views && views->menu() && views->menu()->actions().size() == 9 &&
                 tabs->currentWidget()->objectName() == "networkMonitor", "Missing default monitor or secondary views");
+    const auto ruleLink = [&] {
+        auto cursor = details->document()->find("Show reported rule");
+        if (!cursor.isNull()) cursor.setPosition(cursor.selectionStart() + 1);
+        return cursor;
+    };
+    const auto ruleLinkTarget = [&] {
+        const auto cursor = ruleLink();
+        return cursor.isNull() ? QString() : cursor.charFormat().anchorHref();
+    };
+    const auto ruleLinkPosition = [&] {
+        const auto cursor = ruleLink();
+        require(!cursor.isNull(), "The inspector did not show a rule link");
+        const auto position = details->cursorRect(cursor).center();
+        require(!details->anchorAt(position).isEmpty(), "The rule action is not clickable");
+        return position;
+    };
+    const auto sendRuleMouse = [&](QEvent::Type type, const QPoint& position) {
+        const auto buttons = type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton;
+        QMouseEvent event(type, position, details->viewport()->mapToGlobal(position),
+                          Qt::LeftButton, buttons, Qt::NoModifier);
+        QApplication::sendEvent(details->viewport(), &event);
+    };
+    auto* monitorNav = dashboard.findChild<QPushButton*>("openMonitor");
+    auto* rulesNav = dashboard.findChild<QPushButton*>("openRules");
+    require(monitorNav && rulesNav && monitorNav->isChecked() && !rulesNav->isChecked() && !views->isChecked() &&
+                monitorNav->focusPolicy() == Qt::TabFocus && rulesNav->focusPolicy() == Qt::TabFocus &&
+                views->focusPolicy() == Qt::TabFocus, "Navigation must show the active page and support keyboard focus");
+    const auto openView = [&](const QString& name) {
+        const auto actions = views->menu()->actions();
+        const auto entry = std::ranges::find(actions, name, &QAction::text);
+        require(entry != actions.end(), "Expected this action in Views");
+        (*entry)->trigger();
+        require(views->isChecked() && views->text() == name && !monitorNav->isChecked() && !rulesNav->isChecked(),
+                "Views did not indicate the active page");
+    };
     dashboard.setPendingCount(3);
     require(pending->isVisible() && pending->text().contains("3"), "Missing pending count");
     dashboard.setPendingCount(0);
@@ -155,11 +194,16 @@ void exerciseMonitor(Dashboard& dashboard)
     require(tree->topLevelItemCount() == 3 && first->childCount() == 3 &&
                 first->child(0)->text(1) == "Mixed" && first->child(0)->text(2) == "2",
             "App, UID, address or decision merged incorrectly");
+    require(count->text() == "6 matching events" && timeline->accessibleName() == "All matching events over time",
+            "Monitor did not distinguish the list count from the timeline scope");
     tree->setCurrentItem(first);
-    require(!draft->isEnabled(), "A group with multiple endpoints offered a draft");
+    require(timeline->accessibleName() == "Selected group over time" && !draft->isEnabled(),
+            "A group with multiple endpoints did not show its scope or offered a draft");
     tree->setCurrentItem(first->child(0));
     require(details->toPlainText().contains("<b>note</b>") && details->toPlainText().contains("several IPs") &&
-                draft->isEnabled() && !rule->isVisible(), "Incorrect latest-event inspector or unsafe markup");
+                details->toPlainText().contains("Rule details unavailable in current inventory") &&
+                timeline->accessibleName() == "Selected connection over time" && count->text() == "6 matching events" &&
+                draft->isEnabled() && ruleLinkTarget().isEmpty(), "Incorrect selected-event scope, inspector or unsafe markup");
     first->setExpanded(false);
     require(tree->currentItem() == first && !draft->isEnabled(), "A collapsed connection kept its actions");
     dashboard.setActivity(rows);
@@ -169,17 +213,55 @@ void exerciseMonitor(Dashboard& dashboard)
     tree->setCurrentItem(first->child(0));
     RuleRow known {"r", "allow", "always", "match", "Enabled", 1, false, {}, {}, false, "r"};
     dashboard.setRules({known, known});
-    require(!rule->isVisible(), "Ambiguous reported rule offered a link");
+    require(ruleLinkTarget().isEmpty(), "Ambiguous reported rule offered a link");
     dashboard.setRules({known}, true);
-    require(!rule->isVisible(), "Incomplete inventory offered a link");
+    require(ruleLinkTarget().isEmpty(), "Incomplete inventory offered a link");
     dashboard.setRules({known});
-    require(rule->isVisible() && details->toPlainText().contains("permanent"), "Missing unique rule details");
+    const auto inspector = details->toPlainText();
+    require(ruleLinkTarget() == "reported-rule:7" && inspector.contains("Observed decision") &&
+                inspector.indexOf("Observed decision") < inspector.indexOf("Reported rule") &&
+                inspector.indexOf("Reported rule") < inspector.indexOf("Show reported rule") &&
+                inspector.contains("Current inventory match\nmatch (permanent)"),
+            "Missing or unrelated observed decision, reported rule link or inventory details");
+    auto* themes = dashboard.findChild<ThemePreferences*>()->actions().first()->menu();
+    const auto lightLink = ruleLink().charFormat().foreground().color();
+    themes->actions().at(2)->trigger();
+    const auto darkLink = ruleLink().charFormat().foreground().color();
+    require(darkLink != lightLink && darkLink == dashboard.palette().link().color(),
+            "The inline rule link did not adopt the dark theme link color");
+    themes->actions().first()->trigger();
+    require(ruleLink().charFormat().foreground().color() == lightLink, "The inline rule link kept the dark theme color");
     std::reverse(rows.begin(), rows.end());
     dashboard.setActivity(rows);
     require(tree->currentItem() && tree->currentItem()->text(2) == "2" && details->toPlainText().contains("<b>note</b>"),
             "A new snapshot lost the selection or changed the latest event");
-    rule->click();
+    QApplication::processEvents();
+    auto latest = rows.back();
+    latest.id = 8;
+    latest.unixNano = now;
+    latest.ruleName = "replacement";
+    auto replacement = known;
+    replacement.id = 2;
+    replacement.name = replacement.lookupName = latest.ruleName;
+    dashboard.setRules({known, replacement});
+    sendRuleMouse(QEvent::MouseButtonPress, ruleLinkPosition());
+    auto newSnapshot = rows;
+    newSnapshot.push_back(latest);
+    dashboard.setActivity(newSnapshot);
+    require(ruleLinkTarget() == "reported-rule:8", "A live event did not update its rule link");
+    sendRuleMouse(QEvent::MouseButtonRelease, ruleLinkPosition());
+    if (tabs->currentIndex() == tabIndex(*tabs, "&Rules")) {
+        const auto* table = tabs->currentWidget()->findChild<QTableWidget*>();
+        require(cell(*table, table->currentRow(), 0) == "r", "A live refresh redirected the held rule link");
+        dashboard.openMonitor();
+    }
+    dashboard.setActivity(rows);
+    dashboard.setRules({known});
+    const auto linkPosition = ruleLinkPosition();
+    sendRuleMouse(QEvent::MouseButtonPress, linkPosition);
+    sendRuleMouse(QEvent::MouseButtonRelease, linkPosition);
     require(tabs->currentIndex() == tabIndex(*tabs, "&Rules") &&
+                rulesNav->isChecked() && !monitorNav->isChecked() && !views->isChecked() &&
                 tabs->currentWidget()->findChild<QTableWidget*>()->currentRow() == 0, "Monitor link missed its rule");
     auto* history = dashboard.findChild<QPushButton*>("ruleActivity");
     require(history && history->isEnabled(), "A unique rule did not link back to its events");
@@ -201,12 +283,15 @@ void exerciseMonitor(Dashboard& dashboard)
     require(tree->topLevelItemCount() == 2, "Time filter retained old observations");
     period->setCurrentIndex(0);
     auto* map = dashboard.findChild<CountryMap*>();
-    auto* showMap = dashboard.findChild<QPushButton*>("showMap");
-    auto* meter = dashboard.findChild<QPushButton*>("showBandwidth");
-    require(map && showMap && meter, "Missing geographic or bandwidth views");
-    showMap->click();
+    auto* meter = dashboard.findChild<QWidget*>("bandwidthMeter");
+    auto* mapCountries = dashboard.findChild<QTreeWidget*>("mapCountries");
+    auto* mapOpen = dashboard.findChild<QPushButton*>("mapOpenConnections");
+    auto* filters = dashboard.findChild<QPushButton*>("monitorFilters");
+    require(map && meter && mapCountries && mapOpen && filters && !map->isVisible() && !meter->isVisible(),
+            "Map and bandwidth must be separate from Monitor");
+    filters->setChecked(true);
     QApplication::processEvents();
-    require(map->isVisible() && country->isVisible(), "Map country filter missing");
+    require(country->isVisible(), "Monitor country filter missing");
     country->showPopup();
     QApplication::processEvents();
     country->view()->setCurrentIndex(country->model()->index(country->findData("US"), 0));
@@ -222,6 +307,12 @@ void exerciseMonitor(Dashboard& dashboard)
     require(country->findData("AU") < 0 && country->currentIndex() == 0,
             "The closed country filter did not catch up with live observations");
     dashboard.setActivity(rows);
+    search->setText("no match");
+    openView("Map");
+    QApplication::processEvents();
+    require(map->isVisible() && !tree->isVisible() && !meter->isVisible() &&
+                mapCountries->topLevelItemCount() == 3 && mapCountries->topLevelItem(0)->text(1) == "4",
+            "The map must show recent destinations independently of Monitor's filters");
     // Click central USA on the equirectangular map.
     const auto scale = std::min(map->width() / 360.0, map->height() / 180.0);
     const QPointF point(map->width() / 2.0 - 100 * scale, map->height() / 2.0 - 39 * scale);
@@ -237,18 +328,29 @@ void exerciseMonitor(Dashboard& dashboard)
     QMouseEvent click(QEvent::MouseButtonPress, point, map->mapToGlobal(point),
                       Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
     QApplication::sendEvent(map, &click);
-    require(country->currentData() == "US" && tree->topLevelItemCount() == 1 &&
+    require(monitorNav->isChecked() && country->isVisible() && search->text().isEmpty() &&
+                country->currentData() == "US" && tree->topLevelItemCount() == 1 &&
                 tree->topLevelItem(0)->text(2) == "4", "Map did not filter by the clicked country");
     search->setText("no match");
     require(tree->topLevelItemCount() == 0 && country->currentData() == "US", "Country filter lost on empty results");
-    meter->click();
-    require(dashboard.findChild<QWidget*>("bandwidthMeter")->isVisible(), "Bandwidth view missing");
+    openView("Map");
+    for (int i = 0; i < mapCountries->topLevelItemCount(); ++i) {
+        auto* item = mapCountries->topLevelItem(i);
+        if (item->data(0, Qt::UserRole) == "ZZ") mapCountries->setCurrentItem(item);
+    }
+    require(mapOpen->isEnabled(), "Country list did not offer to show its events");
+    mapOpen->click();
+    require(country->currentData() == "ZZ" && tree->topLevelItemCount() == 1 &&
+                tree->topLevelItem(0)->text(2) == "1", "Country list could not open local or unknown destinations");
+    openView("Bandwidth");
+    auto* timer = meter->findChild<QTimer*>();
+    require(meter->isVisible() && timer && timer->isActive() && !map->isVisible() && !tree->isVisible(),
+            "Bandwidth must sample only on its dedicated page");
     dashboard.revealEvent(7);
-    require(search->text().isEmpty() && country->currentIndex() == 0 && tree->currentItem() && rule->isVisible(),
+    require(!timer->isActive() && search->text().isEmpty() && country->currentIndex() == 0 &&
+                tree->currentItem() && ruleLinkTarget() == "reported-rule:7",
             "Opening recent connection failed to reveal its group");
-    meter->click();
-    showMap->click();
-    dashboard.findChild<QPushButton*>("monitorFilters")->click();
+    filters->setChecked(false);
     dashboard.findChild<QPushButton*>("monitorLog")->click();
     require(tabs->currentIndex() == tabIndex(*tabs, "&Activity") &&
                 tabs->currentWidget()->findChild<QTableWidget*>()->currentRow() == 5,
@@ -282,7 +384,9 @@ void exerciseMonitor(Dashboard& dashboard)
     dashboard.setActivity({rows.back(), other});
     require(details->toPlainText().contains("several IPs"), "Hostname case hid an address change");
     tree->clearSelection();
-    require(!draft->isEnabled() && !rule->isVisible(), "Deselection kept a stale connection actionable");
+    require(!draft->isEnabled() && ruleLinkTarget().isEmpty() &&
+                timeline->accessibleName() == "All matching events over time",
+            "Deselection kept a stale connection actionable or scoped the timeline to it");
     dashboard.setActivity(rows);
     require(tree->selectedItems().empty() && !draft->isEnabled(), "A refresh restored a cleared selection");
     dashboard.setRules({});
@@ -399,17 +503,17 @@ void exerciseCompactMonitor()
     dashboard.setActivity({{1, 1000, "/bin/client", "8.8.8.8", "one.example", "tcp", "allow", 443, 1000, "/bin/client"}});
     dashboard.resize(960, 600);
     dashboard.show();
-    dashboard.findChild<QPushButton*>("showMap")->click();
+    auto* tabs = dashboard.findChild<QTabWidget*>();
+    tabs->setCurrentIndex(tabIndex(*tabs, "Map"));
     QApplication::processEvents();
     auto* map = dashboard.findChild<CountryMap*>();
     auto* credit = dashboard.findChild<QLabel*>("mapCredit");
     auto* tree = dashboard.findChild<QTreeWidget*>("monitorConnections");
     require(dashboard.minimumSizeHint().width() <= 960 && dashboard.minimumSizeHint().height() <= 600,
             "Hidden pages forced the monitor beyond the compact window size");
-    require(map && credit && tree && map->isVisible() && credit->isVisible() &&
-                map->geometry().bottom() < credit->geometry().top() &&
-                credit->geometry().bottom() < tree->geometry().top(),
-            "The country map, attribution and event list overlap at large font sizes");
+    require(map && credit && tree && map->isVisible() && credit->isVisible() && !tree->isVisible() &&
+                map->geometry().bottom() < credit->geometry().top(),
+            "The country map and attribution overlap at large font sizes");
 }
 
 void checkJsonPicker(QFileDialog& dialog)
@@ -1669,8 +1773,15 @@ void exerciseRuleControls(Dashboard& dashboard)
     auto* toggle = dashboard.findChild<QPushButton*>("toggleRule");
     auto* pause = dashboard.findChild<QAction*>("pauseFiltering");
     auto* resume = dashboard.findChild<QAction*>("resumeFiltering");
+    auto* status = dashboard.findChild<QAction*>("filteringStatus");
+    auto* preferences = dashboard.findChild<ThemePreferences*>();
+    auto* filtering = pause ? qobject_cast<QMenu*>(pause->parent()) : nullptr;
+    require(preferences && filtering && preferences->actions().contains(filtering->menuAction()) &&
+                filtering->actions().contains(resume) && !dashboard.menuBar()->actions().contains(filtering->menuAction()),
+            "Application filtering must be under Preferences");
     require(rules && toggle && pause && resume && !pause->isEnabled() && !resume->isEnabled() &&
-                !toggle->isEnabled(), "Disconnected dashboard offered rule controls");
+                !toggle->isEnabled() && status && status->isVisible() && status->text().contains("connect"),
+            "Disconnected dashboard did not explain unavailable rule controls");
     int sent = 0;
     std::optional<std::uint64_t> target;
     bool enabled = false;
@@ -1700,8 +1811,9 @@ void exerciseRuleControls(Dashboard& dashboard)
     rules->setCurrentCell(0, 0);
     dashboard.setControls({7, Interception::Unavailable});
     require(toggle->isEnabled() && toggle->text() == "Disable rule..." && !pause->isEnabled() &&
-                !resume->isEnabled(), "Legacy connection must only offer individual rule changes");
-    const auto confirmToggle = [&](QDialogButtonBox::StandardButton button) {
+                !resume->isEnabled() && status->text().contains("1.7.2"),
+            "Legacy connection must only offer individual rule changes");
+    const auto openToggle = [&] {
         toggle->click();
         QApplication::processEvents();
         auto* dialog = dashboard.findChild<QDialog*>("ruleConfirmation");
@@ -1715,15 +1827,29 @@ void exerciseRuleControls(Dashboard& dashboard)
                     details->toPlainText().endsWith(QString::fromStdString(row.details)) &&
                     !details->horizontalScrollBar()->isVisible() && details->verticalScrollBar()->maximum() > 0,
                 "The confirmation must preserve and wrap the complete plain-text rule");
-        buttons->button(button)->click();
+        return QPointer<QDialog>(dialog);
+    };
+    const auto confirmToggle = [&](QDialogButtonBox::StandardButton button) {
+        openToggle()->findChild<QDialogButtonBox*>()->button(button)->click();
         QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     };
     confirmToggle(QDialogButtonBox::Cancel);
     require(!sent, "Cancel sent a rule change");
+    const auto staleRule = openToggle();
+    dashboard.setRules({row});
+    require(staleRule && !staleRule->isVisible() && staleRule->result() == QDialog::Rejected,
+            "Refreshing inventory did not dismiss a rule confirmation");
+    staleRule->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    require(!sent, "An inventory refresh allowed confirmation of a stale rule");
     confirmToggle(QDialogButtonBox::Save);
     require(sent == 1 && target == 21 && !enabled, "Expected a confirmed disable for the selected rule");
     dashboard.setControls({7, Interception::Unknown, true});
-    require(!toggle->isEnabled() && !pause->isEnabled() && !resume->isEnabled(), "Overlapping controls enabled");
+    require(!toggle->isEnabled() && !pause->isEnabled() && !resume->isEnabled() &&
+                status->isVisible() && status->text().contains("acknowledge"), "Pending command did not lock controls");
+    dashboard.setControls({7, Interception::Unknown, true, "No reply from OpenSnitch. The outcome is unknown."});
+    require(!pause->isEnabled() && !resume->isEnabled() && status->text().contains("outcome is unknown"),
+            "A delayed reply must keep filtering controls locked and explain the uncertainty");
     row.controllableEnabled = false;
     dashboard.setRules({row});
     dashboard.setControls({7, Interception::Unknown});
@@ -1732,15 +1858,22 @@ void exerciseRuleControls(Dashboard& dashboard)
     pause->trigger();
     const QPointer<QMessageBox> pendingConfirmation = confirm();
     dashboard.setPendingCount(2);
-    require(!toggle->isEnabled() && !pause->isEnabled() && !resume->isEnabled(),
-            "A pending decision left enforcement controls enabled");
+    require(!toggle->isEnabled() && !pause->isEnabled() && !resume->isEnabled() && status->text().contains("pending requests"),
+            "A pending decision did not lock filtering controls and explain why");
     confirmDismissed(pendingConfirmation, "A pending decision did not dismiss the confirmation");
     require(sent == 1, "A pending decision did not block a previously opened confirmation");
     dashboard.setPendingCount(0);
     require(toggle->isEnabled() && pause->isEnabled() && resume->isEnabled(),
             "Finishing the queue failed to restore available controls");
     pause->trigger();
-    confirm()->button(QMessageBox::Yes)->click();
+    const QPointer<QMessageBox> globalConfirmation = confirm();
+    auto refreshed = row;
+    refreshed.state = "Disabled";
+    dashboard.setRules({refreshed});
+    dashboard.setControls({7, Interception::Unknown, false, "Received a rule update."});
+    require(globalConfirmation && globalConfirmation->isVisible(),
+            "An unrelated rule or notice update dismissed the global filtering confirmation");
+    globalConfirmation->button(QMessageBox::Yes)->click();
     QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     require(sent == 2 && !target && !enabled, "Global pause targeted an individual rule");
     dashboard.setControls({7, Interception::Paused});

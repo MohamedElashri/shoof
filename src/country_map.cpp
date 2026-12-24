@@ -2,16 +2,25 @@
 #include "ip_literal.h"
 
 #include <QFile>
+#include <QHeaderView>
+#include <QHBoxLayout>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QLabel>
 #include <QLocale>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPushButton>
+#include <QSignalBlocker>
 #include <QToolTip>
+#include <QTreeWidget>
+#include <QVBoxLayout>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
+#include <utility>
 
 namespace {
 QByteArray load(const QString& name)
@@ -105,10 +114,11 @@ CountryMap::CountryMap(QWidget* parent) : QWidget(parent)
     }
 }
 
-void CountryMap::setCounts(const QMap<QString, int>& counts, const QString& selection)
+void CountryMap::setCounts(QMap<QString, int> counts, const QString& selection)
 {
+    counts.remove("ZZ");
     const bool changed = counts_ != counts;
-    counts_ = counts;
+    counts_ = std::move(counts);
     selection_ = selection;
     if (changed && rect().contains(hover_.toPoint())) updateHover(hover_);
     update();
@@ -197,4 +207,97 @@ void CountryMap::mousePressEvent(QMouseEvent* event)
     if (event->button() == Qt::LeftButton && !code.isEmpty()) {
         emit countrySelected(code);
     }
+}
+
+DestinationMap::DestinationMap(QWidget* parent) : QWidget(parent)
+{
+    setObjectName("destinationMap");
+    auto* layout = new QVBoxLayout(this);
+    layout->setContentsMargins(0, 4, 0, 0);
+    auto* title = new QLabel("Destination map", this);
+    title->setProperty("heading", true);
+    layout->addWidget(title);
+    auto* subtitle = new QLabel("Approximate destination countries in recent activity", this);
+    subtitle->setProperty("muted", true);
+    subtitle->setWordWrap(true);
+    layout->addWidget(subtitle);
+
+    auto* columns = new QHBoxLayout;
+    layout->addLayout(columns, 1);
+    map_ = new CountryMap(this);
+    columns->addWidget(map_, 3);
+
+    auto* sidebar = new QVBoxLayout;
+    columns->addLayout(sidebar, 1);
+    countries_ = new QTreeWidget(this);
+    countries_->setObjectName("mapCountries");
+    countries_->setAccessibleName("Destination countries and event counts");
+    countries_->setHeaderLabels({"Country", "Events"});
+    countries_->setRootIsDecorated(false);
+    countries_->setUniformRowHeights(true);
+    countries_->header()->setStretchLastSection(false);
+    countries_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+    countries_->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    sidebar->addWidget(countries_, 1);
+    empty_ = new QLabel("No reported destinations yet.", this);
+    empty_->setWordWrap(true);
+    empty_->setAlignment(Qt::AlignCenter);
+    empty_->setProperty("muted", true);
+    sidebar->addWidget(empty_, 1);
+    countries_->hide();
+    open_ = new QPushButton("View connections", this);
+    open_->setObjectName("mapOpenConnections");
+    open_->setEnabled(false);
+    sidebar->addWidget(open_);
+
+    auto* credit = new QLabel("Country data from DB-IP Lite (Dec 2026) and Natural Earth", this);
+    credit->setObjectName("mapCredit");
+    credit->setWordWrap(true);
+    credit->setProperty("muted", true);
+    layout->addWidget(credit);
+
+    connect(map_, &CountryMap::countrySelected, this, &DestinationMap::countrySelected);
+    connect(countries_, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem* item) {
+        open_->setEnabled(item != nullptr);
+        map_->setCounts(counts_, item ? item->data(0, Qt::UserRole).toString() : QString());
+    });
+    const auto openCountry = [this](QTreeWidgetItem* item) {
+        if (item) emit countrySelected(item->data(0, Qt::UserRole).toString());
+    };
+    connect(countries_, &QTreeWidget::itemActivated, this, openCountry);
+    connect(open_, &QPushButton::clicked, this, [this, openCountry] { openCountry(countries_->currentItem()); });
+}
+
+void DestinationMap::setActivity(const std::vector<ActivityRow>& activity)
+{
+    QMap<QString, int> counts;
+    for (const auto& row : activity) {
+        const auto code = countryCode(QString::fromStdString(row.address));
+        ++counts[code.isEmpty() ? QStringLiteral("ZZ") : code];
+    }
+    if (counts == counts_) return;
+    counts_ = std::move(counts);
+
+    std::vector<std::pair<int, QString>> ranked;
+    for (auto it = counts_.cbegin(); it != counts_.cend(); ++it) {
+        ranked.emplace_back(it.value(), it.key());
+    }
+    std::ranges::stable_sort(ranked, std::greater<>(), &std::pair<int, QString>::first);
+    const auto* current = countries_->currentItem();
+    const auto selection = current ? current->data(0, Qt::UserRole).toString() : QString();
+    const QSignalBlocker block(countries_);
+    countries_->clear();
+    QTreeWidgetItem* selected = nullptr;
+    for (const auto& [count, code] : ranked) {
+        const auto name = countryName(code == "ZZ" ? QString() : code);
+        auto* item = new QTreeWidgetItem(countries_, {name, QString::number(count)});
+        item->setData(0, Qt::UserRole, code);
+        item->setTextAlignment(1, Qt::AlignRight | Qt::AlignVCenter);
+        if (code == selection) selected = item;
+    }
+    countries_->setCurrentItem(selected);
+    countries_->setVisible(!counts_.isEmpty());
+    empty_->setVisible(counts_.isEmpty());
+    open_->setEnabled(selected != nullptr);
+    map_->setCounts(counts_, selected ? selection : QString());
 }

@@ -16,6 +16,7 @@
 #include <vector>
 
 class ActivityTrend;
+class DestinationMap;
 class NetworkMonitor;
 class QAction;
 class QByteArray;
@@ -51,8 +52,6 @@ public:
     void openMonitor();
     void openRules();
     void revealEvent(std::uint64_t id);
-    QAction* pauseAction() const { return pauseFiltering_; }
-    QAction* resumeAction() const { return resumeFiltering_; }
     void setActivity(const std::vector<ActivityRow>& activity);
     void inspectApplication(const std::string& path, std::uint32_t uid);
     void setAlerts(const std::vector<AlertRow>& alerts);
@@ -142,6 +141,7 @@ private:
     QPushButton* showPrompt_;
     QTabWidget* tabs_;
     NetworkMonitor* monitor_;
+    DestinationMap* destinationMap_;
     QWidget* activityPage_;
     QLineEdit* applicationFilter_;
     QTableWidget* applications_;
@@ -175,7 +175,9 @@ private:
     QWidget* rulesPage_;
     ControlState controls_;
     QPointer<QDialog> controlConfirmation_;
+    bool confirmingRule_ = false;
     bool hasPendingRequests_ = false;
+    QAction* filteringStatus_;
     QAction* pauseFiltering_;
     QAction* resumeFiltering_;
     QPushButton* toggleRule_;

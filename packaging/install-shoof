@@ -16,7 +16,7 @@ import subprocess
 import sys
 import tempfile
 
-PACKAGE_VERSION = "0.1.5"
+PACKAGE_VERSION = "0.1.6"
 PACKAGE_FORMAT = "deb"
 PACKAGE_NAME = (f"shoof_{PACKAGE_VERSION}_amd64.deb" if PACKAGE_FORMAT == "deb"
                 else f"shoof-{PACKAGE_VERSION}-1.fc44.x86_64.rpm")

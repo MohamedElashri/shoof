@@ -6,7 +6,9 @@
 #include "network_monitor.h"
 #include "activity_export_file.h"
 #include "activity_note.h"
+#include "bandwidth_meter.h"
 #include "blocklist_draft.h"
+#include "country_map.h"
 #include "rule_confirmation.h"
 #include "rule_draft.h"
 #include "theme_preferences.h"
@@ -340,15 +342,18 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     keepActivity_->setCheckable(true);
     keepActivity_->setEnabled(false);
     file->addAction("&Quit", QKeySequence::Quit, this, std::move(quit));
-    auto* filtering = menuBar()->addMenu("F&iltering");
+    auto* preferences = new ThemePreferences(menuBar());
+    menuBar()->addMenu(preferences);
+    auto* filtering = preferences->addMenu("Application &filtering");
+    filteringStatus_ = filtering->addAction(QString());
+    filteringStatus_->setObjectName("filteringStatus");
+    filteringStatus_->setEnabled(false);
     pauseFiltering_ = filtering->addAction("&Pause application filtering...", this, [this] { confirmControl(false); });
     resumeFiltering_ = filtering->addAction("&Resume application filtering...", this, [this] { confirmControl(true); });
     pauseFiltering_->setObjectName("pauseFiltering");
     resumeFiltering_->setObjectName("resumeFiltering");
     pauseFiltering_->setEnabled(false);
     resumeFiltering_->setEnabled(false);
-    auto* preferences = new ThemePreferences(menuBar());
-    menuBar()->addMenu(preferences);
     connect(preferences, &ThemePreferences::appearanceChanged, this, &Dashboard::refreshActivity);
     auto* help = menuBar()->addMenu("&Help");
     auto* about = help->addAction("&About Shoof", this, &Dashboard::showAbout);
@@ -404,6 +409,7 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     views->setMenu(menu);
     for (auto* button : {monitor, rulesButton, views}) {
         button->setProperty("nav", true);
+        button->setFocusPolicy(Qt::TabFocus);
         button->setCheckable(true);
         button->setAutoExclusive(true);
         top->addWidget(button);
@@ -916,6 +922,27 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     systemFirewallRules_->setColumnWidth(1, 150);
     systemFirewallLayout->addWidget(systemFirewallRules_, 1);
     tabs_->addTab(systemFirewallPage, "S&ystem firewall");
+
+    destinationMap_ = new DestinationMap(tabs_);
+    tabs_->insertTab(tabs_->indexOf(activityPage_) + 1, destinationMap_, "Map");
+    auto* bandwidthPage = new QWidget(tabs_);
+    bandwidthPage->setObjectName("bandwidthPage");
+    auto* bandwidthLayout = new QVBoxLayout(bandwidthPage);
+    bandwidthLayout->setContentsMargins(0, 4, 0, 0);
+    auto* bandwidthTitle = new QLabel("Bandwidth", bandwidthPage);
+    bandwidthTitle->setProperty("heading", true);
+    bandwidthLayout->addWidget(bandwidthTitle);
+    auto* bandwidthSubtitle = new QLabel("System-wide download and upload over the last minute", bandwidthPage);
+    bandwidthSubtitle->setProperty("muted", true);
+    bandwidthSubtitle->setWordWrap(true);
+    bandwidthLayout->addWidget(bandwidthSubtitle);
+    bandwidthLayout->addWidget(new BandwidthMeter(bandwidthPage), 1);
+    auto* bandwidthNote = new QLabel("VPN and virtual interfaces can count the same bytes twice.", bandwidthPage);
+    bandwidthNote->setProperty("muted", true);
+    bandwidthNote->setWordWrap(true);
+    bandwidthLayout->addWidget(bandwidthNote);
+    tabs_->insertTab(tabs_->indexOf(destinationMap_) + 1, bandwidthPage, "Bandwidth");
+
     tabs_->tabBar()->hide();
     for (int i = 0; i < tabs_->count(); ++i) {
         if (tabs_->widget(i) == rulesPage_) continue;
@@ -924,6 +951,11 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     }
     monitor_ = new NetworkMonitor(activityRows_, tabs_);
     tabs_->addTab(monitor_, "Monitor");
+    connect(preferences, &ThemePreferences::appearanceChanged, monitor_, &NetworkMonitor::refresh);
+    connect(destinationMap_, &DestinationMap::countrySelected, this, [this](const QString& code) {
+        monitor_->filterCountry(code);
+        openMonitor();
+    });
     connect(monitor, &QPushButton::clicked, this, &Dashboard::openMonitor);
     connect(rulesButton, &QPushButton::clicked, this, &Dashboard::openRules);
     connect(tabs_, &QTabWidget::currentChanged, this, [=, this](int index) {
@@ -1080,6 +1112,7 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     connect(alerts_, &QTableWidget::itemSelectionChanged, this, &Dashboard::refreshAlertDetails);
     refreshActivityGroups();
     syncActivityGroupSelection();
+    refreshControls();
 }
 
 void Dashboard::setStatus(const QString& status)
@@ -1121,6 +1154,7 @@ void Dashboard::setActivity(const std::vector<ActivityRow>& activity)
 {
     activityRows_ = activity;
     monitor_->refresh();
+    destinationMap_->setActivity(activityRows_);
     clearActivity_->setEnabled(!activityRows_.empty() || historyFailed_);
     if (activityRows_.empty()) {
         clearApplicationScope();
@@ -1289,7 +1323,7 @@ void Dashboard::refreshAlertDetails()
 
 void Dashboard::setRules(const std::vector<RuleRow>& rules, bool truncated)
 {
-    if (controlConfirmation_) controlConfirmation_->reject();
+    if (controlConfirmation_ && confirmingRule_) controlConfirmation_->reject();
     const auto* selected = rules_->item(rules_->currentRow(), 0);
     const auto selectedId = selected && selected->isSelected() ? selected->data(Qt::UserRole) : QVariant();
     const QSignalBlocker block(rules_);
@@ -1539,7 +1573,10 @@ void Dashboard::setControls(const ControlState& state)
     if (controls_ == state) {
         return;
     }
-    if (controlConfirmation_) controlConfirmation_->reject();
+    if (controlConfirmation_ && (controls_.session != state.session ||
+                                 controls_.interception != state.interception || controls_.busy != state.busy)) {
+        controlConfirmation_->reject();
+    }
     if (controls_.busy && controls_.session != state.session) {
         showNotice("OpenSnitch disconnected during a change. Check the rule or filtering state.");
     } else if (!state.notice.empty() && state.notice != controls_.notice) {
@@ -1555,9 +1592,15 @@ void Dashboard::refreshControls()
     const bool supported = state.session && state.interception != Interception::Unavailable;
     pauseFiltering_->setEnabled(supported && !state.busy && !hasPendingRequests_ && state.interception != Interception::Paused);
     resumeFiltering_->setEnabled(supported && !state.busy && !hasPendingRequests_ && state.interception != Interception::Resumed);
-    for (auto* action : {pauseFiltering_, resumeFiltering_}) {
-        action->setStatusTip(supported ? QString() : "Requires a running OpenSnitch 1.7.2 or 1.8.0 firewall.");
-    }
+    QString explanation;
+    if (!state.session) explanation = "Waiting for OpenSnitch to connect.";
+    else if (!supported) explanation = "Requires a running OpenSnitch 1.7.2 or 1.8.0 firewall.";
+    else if (state.busy) explanation = state.notice.empty() ? "Waiting for OpenSnitch to acknowledge the change."
+                                                            : QString::fromStdString(state.notice);
+    else if (hasPendingRequests_) explanation = "Answer pending requests before changing filtering.";
+    else if (state.interception == Interception::Unknown) explanation = "Current filtering state unknown.";
+    filteringStatus_->setText(explanation);
+    filteringStatus_->setVisible(!explanation.isEmpty());
     refreshRuleDetails();
 }
 
@@ -1569,9 +1612,11 @@ void Dashboard::confirmControl(bool enable, std::optional<std::uint64_t> ruleId)
     if (isHidden() || isMinimized()) present();
     const auto confirm = [this, session = controls_.session, ruleId, enable](QDialog* dialog, int accepted) {
         controlConfirmation_ = dialog;
+        confirmingRule_ = ruleId.has_value();
         connect(dialog, &QDialog::finished, this, [=, this](int result) {
             if (controlConfirmation_ != dialog) return;
             controlConfirmation_.clear();
+            confirmingRule_ = false;
             if (result == accepted && controls_.session == session && !controls_.busy && !hasPendingRequests_) {
                 emit controlRequested(session, ruleId, enable);
             }

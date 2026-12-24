@@ -3,7 +3,7 @@ project(shoof LANGUAGES CXX)
 
 option(SHOOF_NOBLE_DEB "Build an Ubuntu 24.04 amd64 DEB" OFF)
 option(SHOOF_FEDORA_RPM "Build a Fedora 44 x86_64 RPM" OFF)
-set(SHOOF_PACKAGE_VERSION "0.1.5" CACHE STRING "Version for native packages")
+set(SHOOF_PACKAGE_VERSION "0.1.6" CACHE STRING "Version for native packages")
 if(SHOOF_NOBLE_DEB AND SHOOF_FEDORA_RPM)
     message(FATAL_ERROR "Select one package format per build")
 endif()

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "dashboard_data.h"
+
 #include <QMap>
 #include <QPainterPath>
 #include <QWidget>
@@ -11,7 +13,7 @@ class CountryMap final : public QWidget {
     Q_OBJECT
 public:
     explicit CountryMap(QWidget* parent);
-    void setCounts(const QMap<QString, int>& counts, const QString& selection);
+    void setCounts(QMap<QString, int> counts, const QString& selection);
 
 signals:
     void countrySelected(const QString& code);
@@ -31,4 +33,25 @@ private:
     QMap<QString, int> counts_;
     QString selection_;
     QPointF hover_ {-1, -1};
+};
+
+class QLabel;
+class QPushButton;
+class QTreeWidget;
+
+class DestinationMap final : public QWidget {
+    Q_OBJECT
+public:
+    explicit DestinationMap(QWidget* parent);
+    void setActivity(const std::vector<ActivityRow>& activity);
+
+signals:
+    void countrySelected(const QString& code);
+
+private:
+    CountryMap* map_;
+    QTreeWidget* countries_;
+    QLabel* empty_;
+    QPushButton* open_;
+    QMap<QString, int> counts_;
 };

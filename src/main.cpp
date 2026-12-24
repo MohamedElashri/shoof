@@ -326,8 +326,6 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
         if (recent->isEmpty()) recent->addAction("No recent decisions")->setEnabled(false);
     });
     trayMenu.addSeparator();
-    trayMenu.addAction(dashboard.pauseAction());
-    trayMenu.addAction(dashboard.resumeAction());
     trayMenu.addMenu(dashboard.findChild<ThemePreferences*>());
     trayMenu.addSeparator();
     trayMenu.addAction("About Shoof", &dashboard, &Dashboard::showAbout);
@@ -464,8 +462,8 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
         if (state.ready) {
             status = QString("OpenSnitch %1 connected | ").arg(displayVersion(session->version()));
             switch (state.controls.interception) {
-            case Interception::Paused: status += "Application filtering paused"; break;
-            case Interception::Resumed: status += "Application filtering resumed"; break;
+            case Interception::Paused: status += "Filtering pause acknowledged"; break;
+            case Interception::Resumed: status += "Filtering resume acknowledged"; break;
             case Interception::Unknown: status += "Application filtering status unknown"; break;
             case Interception::Unavailable:
                 status += state.firewallRunning ? "Firewall active at connection" : "Firewall inactive at connection";

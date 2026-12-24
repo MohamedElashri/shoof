@@ -7,8 +7,6 @@
 #include <map>
 
 class ActivityTrend;
-class BandwidthMeter;
-class CountryMap;
 class QComboBox;
 class QLabel;
 class QLineEdit;
@@ -26,6 +24,7 @@ public:
     void setRules(const std::vector<RuleRow>& rules, bool truncated);
     void focusSearch();
     void filterRule(const QString& name);
+    void filterCountry(const QString& code);
     void reveal(const ActivityRow& row);
 
 signals:
@@ -53,16 +52,12 @@ private:
     QComboBox* action_;
     QComboBox* period_;
     QComboBox* country_;
-    QPushButton* mapButton_;
-    QPushButton* bandwidthButton_;
+    QPushButton* filters_;
     ActivityTrend* trend_;
-    BandwidthMeter* bandwidth_;
     QTreeWidget* tree_;
     QLabel* empty_;
     QLabel* total_;
-    CountryMap* map_;
     QTextBrowser* details_;
-    QPushButton* rule_;
     QPushButton* draft_;
     QPushButton* log_;
 };

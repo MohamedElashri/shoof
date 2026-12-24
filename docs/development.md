@@ -14,6 +14,10 @@ python3 -B tests/install_shoof_fedora_test.py
 
 For native packages, use the Ubuntu 24.04 or Fedora 44 build environment and the matching CMake options shown in the CI workflow. [Package build workflow](../.github/workflows/release.yml)
 
+## README screenshots
+
+Capture the actual Shoof windows with sample traffic. Use the same sample events, selected row, font, and window dimensions in both themes. The Monitor, Rules, and Map captures use 1160 by 740 logical pixels at 2x scale. Capture the prompt at its natural size with the same scale. Save the light PNG at its existing path under `docs/images` and the dark PNG beside it with the `-dark` suffix. Check both at their display size in the [README](../README.md).
+
 ## Release
 
 1. Update `SHOOF_PACKAGE_VERSION` in [CMakeLists.txt](../CMakeLists.txt) and `PACKAGE_VERSION` in the [installer template](../packaging/install-shoof). The package version is also shown in **About Shoof**.

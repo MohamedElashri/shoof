@@ -128,11 +128,20 @@ void applyAppearance(QApplication& app, bool dark)
             font-weight: 600;
         }
         QTabWidget::pane { border: 0; }
-        QPushButton[nav="true"] { border-color: transparent; padding: 5px 13px; font-weight: 600; }
-        QPushButton[nav="true"]:hover, QPushButton[nav="true"]:checked {
-            color: %1;
-            background: palette(alternate-base);
+        QPushButton[nav="true"] {
+            border-color: transparent;
+            border-radius: 6px;
+            outline: none;
+            padding: 5px 13px;
+            font-weight: 600;
         }
+        QPushButton[nav="true"]:hover { background: palette(alternate-base); }
+        QPushButton[nav="true"]:checked {
+            background: palette(highlight);
+            color: palette(highlighted-text);
+        }
+        QPushButton[nav="true"]:focus { border-color: %1; }
+        QPushButton[nav="true"]:checked:focus { border-color: palette(highlighted-text); }
         QPushButton#moreViews { padding-right: 22px; }
         QPushButton#showPending, QPushButton#pendingRequests {
             background: palette(highlight);

@@ -1,10 +1,12 @@
 #include "bandwidth_meter.h"
 
 #include <QFile>
+#include <QFontMetrics>
 #include <QPainter>
 #include <QPainterPath>
 
 #include <algorithm>
+#include <cmath>
 
 namespace {
 
@@ -78,7 +80,7 @@ BandwidthMeter::BandwidthMeter(QWidget* parent) : QWidget(parent), timer_(this)
     setAccessibleName("System network traffic over the last 60 seconds");
     setToolTip("System-wide receive and transmit rates from /proc/net/dev, excluding loopback. "
                "Traffic through virtual interfaces such as VPNs may be counted twice.");
-    setFixedHeight(std::max(78, fontMetrics().height() * 3 + 12));
+    setMinimumHeight(190);
     timer_.setInterval(1000);
     connect(&timer_, &QTimer::timeout, this, &BandwidthMeter::sample);
 }
@@ -107,10 +109,10 @@ void BandwidthMeter::sample()
         up_.clear();
     } else {
         const auto& latest = history_.samples().back();
-        down_ = "Download  " + rate(latest.receivedPerSecond);
-        up_ = "Upload  " + rate(latest.sentPerSecond);
+        down_ = rate(latest.receivedPerSecond);
+        up_ = rate(latest.sentPerSecond);
     }
-    setAccessibleDescription(down_ + " " + up_);
+    setAccessibleDescription(up_.isEmpty() ? down_ : QString("Download %1. Upload %2.").arg(down_, up_));
     update();
 }
 
@@ -118,41 +120,71 @@ void BandwidthMeter::paintEvent(QPaintEvent*)
 {
     QPainter painter(this);
     const auto colors = palette();
+    painter.fillRect(rect(), colors.base());
     const bool dark = colors.base().color().lightness() < 128;
     const QColor download(dark ? "#86bcff" : "#254cb1");
     const QColor upload(dark ? "#6cddc1" : "#006956");
-    const int row = (height() - 6) / 3;
-    const int left = fontMetrics().horizontalAdvance("Download  1024 MiB/s") + 24;
-    const auto label = [&](int index, const QColor& pen, const QString& text) {
-        painter.setPen(pen);
-        painter.drawText(QRect(8, 3 + row * index, left - 12, row), Qt::AlignVCenter, text);
-    };
-    label(0, colors.windowText().color(), "System traffic (60 s)");
-    label(1, download, down_);
-    label(2, upload, up_);
-
-    const QRectF plot(left, 6, width() - left - 6, height() - 12);
-    if (plot.isEmpty()) {
-        return;
-    }
-    const double center = plot.center().y();
-    painter.setPen(colors.mid().color());
-    painter.drawLine(QPointF(plot.left(), center), QPointF(plot.right(), center));
     const auto& samples = history_.samples();
-    if (samples.empty()) {
-        return;
-    }
-    double peak = 1;
+    double peak = 1024;
     for (const auto& s : samples) {
         peak = std::max({peak, s.receivedPerSecond, s.sentPerSecond});
     }
+    peak = std::exp2(std::ceil(std::log2(peak)));
+    constexpr qint64 timeStep = 10'000;
+    const auto window = samples.empty() ? timeStep : std::clamp(
+        (samples.back().timeMs - samples.front().timeMs + timeStep - 1) / timeStep * timeStep,
+        timeStep, static_cast<qint64>(BandwidthHistory::windowMs));
+
+    constexpr int margin = 18;
+    const auto normalFont = painter.font();
+    const auto metrics = painter.fontMetrics();
+    const int row = metrics.height();
+    auto valueFont = normalFont;
+    valueFont.setBold(true);
+    valueFont.setPointSizeF(std::max(14.0, normalFont.pointSizeF() * 1.35));
+    const int valueRow = QFontMetrics(valueFont).height();
+    const int rateWidth = std::max(metrics.horizontalAdvance(rate(peak)), metrics.horizontalAdvance(rate(peak / 2)));
+    const int left = rateWidth + margin + 10;
+    const int top = row + valueRow + margin * 2;
+    const QRectF plot(left, top, width() - left - margin, height() - top - row - margin);
+    if (plot.isEmpty()) return;
+
+    const int columnWidth = width() / 2 - margin * 2;
+    const auto measure = [&](int x, const QString& label, const QString& value, const QColor& color) {
+        painter.setFont(normalFont);
+        painter.setPen(color);
+        painter.drawText(QRect(x, margin, columnWidth, row), Qt::AlignVCenter, label);
+        painter.setFont(valueFont);
+        painter.setPen(colors.text().color());
+        painter.drawText(QRect(x, margin + row, columnWidth, valueRow), Qt::AlignVCenter, value);
+    };
+    measure(margin, "Download", up_.isEmpty() ? "-" : down_, download);
+    measure(width() / 2 + margin, "Upload", up_.isEmpty() ? "-" : up_, upload);
+    painter.setFont(normalFont);
+
+    for (const double level : {0.0, 0.5, 1.0}) {
+        const auto y = plot.bottom() - level * plot.height();
+        painter.setPen(colors.mid().color());
+        painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y));
+        painter.setPen(colors.text().color());
+        painter.drawText(QRectF(0, y - row / 2.0, left - 8, row), Qt::AlignRight | Qt::AlignVCenter,
+                         rate(peak * level));
+    }
+    const QRectF timeLabels(plot.left(), plot.bottom() + 6, plot.width(), row);
+    painter.drawText(timeLabels, Qt::AlignLeft, QString("%1 s ago").arg(window / 1000));
+    painter.drawText(timeLabels, Qt::AlignRight, "Now");
+    if (samples.empty()) {
+        painter.drawText(plot, Qt::AlignCenter, down_);
+        return;
+    }
+
     painter.setRenderHint(QPainter::Antialiasing);
-    const auto draw = [&](QColor color, auto field, int direction) {
+    const auto draw = [&](const QColor& color, auto field) {
         QPainterPath line;
         for (const auto& s : samples) {
             const auto age = samples.back().timeMs - s.timeMs;
-            const auto x = plot.right() - plot.width() * age / BandwidthHistory::windowMs;
-            const auto y = center + direction * plot.height() * 0.48 * (s.*field) / peak;
+            const auto x = plot.right() - plot.width() * age / window;
+            const auto y = plot.bottom() - plot.height() * (s.*field) / peak;
             if (&s == &samples.front()) {
                 line.moveTo(x, y);
             } else {
@@ -163,11 +195,7 @@ void BandwidthMeter::paintEvent(QPaintEvent*)
         painter.setPen(Qt::NoPen);
         painter.setBrush(color);
         painter.drawEllipse(line.currentPosition(), 2.5, 2.5);
-        line.lineTo(plot.right(), center);
-        line.lineTo(line.elementAt(0).x, center);
-        color.setAlpha(38);
-        painter.fillPath(line, color);
     };
-    draw(download, &BandwidthHistory::Sample::receivedPerSecond, -1);
-    draw(upload, &BandwidthHistory::Sample::sentPerSecond, 1);
+    draw(download, &BandwidthHistory::Sample::receivedPerSecond);
+    draw(upload, &BandwidthHistory::Sample::sentPerSecond);
 }
