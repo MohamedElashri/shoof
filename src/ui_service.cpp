@@ -1,4 +1,5 @@
 #include "ui_service.h"
+#include "rule_summary.h"
 
 #include <QDateTime>
 #include <QJsonDocument>
@@ -14,6 +15,7 @@
 #include <iterator>
 #include <limits>
 #include <string_view>
+#include <thread>
 #include <arpa/inet.h>
 
 namespace {
@@ -26,6 +28,8 @@ constexpr size_t executablePathLimit = 4096;
 constexpr size_t alertLimit = 64;
 constexpr size_t ruleNameLimit = 512;
 constexpr size_t ruleRequestLimit = 64;
+// Leave gRPC workers for the notification stream, heartbeats and overload replies.
+constexpr size_t promptLimit = 4;
 constexpr std::string_view confirmedRuleState = "Enabled | Confirmed in inventory";
 constexpr int operatorScanLimit = 64;
 constexpr size_t listDirectoryLimit = 512;
@@ -39,6 +43,8 @@ std::atomic<uint64_t> nextPromptId {1};
 std::atomic<uint64_t> nextActivityId {1};
 std::atomic<uint64_t> nextRuleId {1};
 std::atomic<uint64_t> nextAlertId {1};
+std::atomic<uint64_t> nextSessionId {1};
+std::atomic<uint64_t> nextCommandId {1};
 
 const char* ruleDuration(Duration duration)
 {
@@ -143,36 +149,13 @@ std::string attributableRuleName(const std::string& name)
     return displayText(name, ruleNameLimit) == name ? name : std::string();
 }
 
-bool validReportedHost(std::string_view host)
-{
-    if (host.size() > 253 || host.empty() || host.back() == '.') {
-        return false;
-    }
-    const auto letter = [](char character) {
-        return (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z');
-    };
-    const auto alphanumeric = [&](char character) {
-        return letter(character) || (character >= '0' && character <= '9');
-    };
-    while (true) {
-        const auto dot = host.find('.');
-        const auto label = host.substr(0, dot);
-        if (label.empty() || label.size() > 63 || !alphanumeric(label.front()) || !alphanumeric(label.back()) ||
-            !std::ranges::all_of(label, [&](char character) { return alphanumeric(character) || character == '-'; })) {
-            return false;
-        }
-        if (dot == std::string_view::npos) {
-            return std::ranges::any_of(label, letter);
-        }
-        host.remove_prefix(dot + 1);
-    }
-}
-
 bool validRuleScope(const Prompt& prompt, Duration duration, RuleScope scope)
 {
     switch (scope) {
     case RuleScope::ExactConnection: return true;
     case RuleScope::ReportedHost: return duration != Duration::Once && !prompt.host.empty();
+    case RuleScope::Application:
+    case RuleScope::ProtocolPort:
     case RuleScope::AnyDestination: return duration != Duration::Once;
     }
     return false;
@@ -325,7 +308,7 @@ RuleRow describeRule(const protocol::Rule& rule, std::string state, bool request
     return {displayText(rule.name(), ruleNameLimit), displayText(rule.action(), 32), displayText(rule.duration(), 32),
             std::move(report.summary), std::move(state), nextRuleId++, report.usesList, std::move(report.details),
             std::move(report.listSources), report.listSourcesLimited,
-            requested ? std::string() : attributableRuleName(rule.name())};
+            requested ? std::string() : attributableRuleName(rule.name()), {}, ruleSummary(rule)};
 }
 
 SystemFirewallRuleRow describeSystemFirewallRule(const protocol::FwRule& rule)
@@ -432,12 +415,41 @@ bool validRequest(const protocol::Connection& connection)
            connection.process_id() != 0 && isIpAddress(connection.dst_ip());
 }
 
-bool matchesRequestedRule(const protocol::Rule& reported, const protocol::Rule& requested)
+bool matchesRequestedRule(const protocol::Rule& reported, const protocol::Rule& requested, DaemonVersion version)
 {
     auto expected = requested;
     // OpenSnitch assigns its own creation timestamp when it loads the reply.
     expected.set_created(reported.created());
+    if (version == DaemonVersion::Ubuntu15 && expected.operator_().type() == "list") {
+        // Compare the decoded predicates independently of JSON layout.
+        expected.mutable_operator_()->set_data(reported.operator_().data());
+    }
     return expected.SerializeAsString() == reported.SerializeAsString();
+}
+
+// OpenSnitch replaces the entire rule. Only round-trip complete, inspectable
+// conditions and lifetimes that cannot restart an expiration timer.
+bool canToggle(const protocol::Rule& rule, DaemonVersion version)
+{
+    const auto& name = rule.name();
+    if (name.empty() || name.size() > 250 || name.find('/') != std::string::npos ||
+        !isPrintableAscii(name) || name == "." || name == ".." ||
+        (rule.duration() != "always" && rule.duration() != "until restart") ||
+        (rule.action() != "allow" && rule.action() != "deny" && rule.action() != "reject")) {
+        return false;
+    }
+    const auto simple = [](const protocol::Operator& op) {
+        constexpr std::array<std::string_view, 6> operands {
+            "process.path", "user.id", "protocol", "dest.ip", "dest.host", "dest.port",
+        };
+        return op.type() == "simple" && op.list().empty() && !op.data().empty() &&
+               op.data().size() <= 512 && isPrintableAscii(op.data()) &&
+               std::ranges::find(operands, op.operand()) != operands.end();
+    };
+    const auto& op = rule.operator_();
+    return simple(op) || (op.type() == "list" && op.operand() == "list" &&
+                          (version == DaemonVersion::Ubuntu15 || op.data().empty()) &&
+                          !op.list().empty() && op.list_size() <= 5 && std::ranges::all_of(op.list(), simple));
 }
 
 } // namespace
@@ -479,7 +491,7 @@ grpc::Status UiService::Subscribe(grpc::ServerContext* context, const protocol::
         const auto hasName = [&](const protocol::Rule& reported) { return reported.name() == pending.rule.name(); };
         const auto reported = std::find_if(first, last, hasName);
         if (reported != last && std::find_if(std::next(reported), last, hasName) == last &&
-            matchesRequestedRule(*reported, pending.rule)) {
+            matchesRequestedRule(*reported, pending.rule, version_)) {
             (*rules)[std::distance(first, reported)].state = confirmedRuleState;
             reportedRequestIds_.push_back(pending.row.id);
         } else {
@@ -491,6 +503,18 @@ grpc::Status UiService::Subscribe(grpc::ServerContext* context, const protocol::
 
     std::ranges::sort(*rules, {}, &RuleRow::name);
     rulesTruncated_ = request->rules_size() > count || rules->size() + unresolved.size() > ruleLimit;
+    if (!rulesTruncated_) {
+        for (const auto& rule : request->rules()) {
+            if (!canToggle(rule, version_)) {
+                continue;
+            }
+            auto [row, end] = std::ranges::equal_range(*rules, rule.name(), {}, &RuleRow::name);
+            if (end - row == 1) {
+                row->controllableEnabled = rule.enabled();
+                controllableRules_.emplace(row->id, rule);
+            }
+        }
+    }
     if (rules->size() + unresolved.size() > ruleLimit) {
         std::stable_partition(rules->begin(), rules->end(), [](const RuleRow& row) {
             return row.state == confirmedRuleState;
@@ -501,6 +525,11 @@ grpc::Status UiService::Subscribe(grpc::ServerContext* context, const protocol::
     rules->insert(rules->begin(), std::make_move_iterator(unresolved.begin()), std::make_move_iterator(unresolved.end()));
     subscribed_ = true;
     firewallRunning_ = request->isfirewallrunning();
+    controls_.session = nextSessionId++;
+    // Modern daemons report firewall status, not whether interception is paused.
+    if (firewallRunning_ && version_ != DaemonVersion::Ubuntu15) {
+        controls_.interception = Interception::Unknown;
+    }
     settings_ = std::move(settings);
     systemFirewall_ = std::move(systemFirewall);
     rules_ = std::move(rules);
@@ -587,21 +616,79 @@ grpc::Status UiService::Ping(grpc::ServerContext*, const protocol::PingRequest* 
 }
 
 grpc::Status UiService::Notifications(
-    grpc::ServerContext*,
+    grpc::ServerContext* context,
     grpc::ServerReaderWriter<protocol::Notification, protocol::NotificationReply>* stream)
 {
-    return watchNotifications([&] {
-        protocol::NotificationReply greeting;
-        return stream->Read(&greeting) && greeting.id() == 0 && greeting.code() == protocol::OK &&
-               greeting.data().empty();
-    }, [&] {
-        protocol::NotificationReply unexpected;
-        return stream->Read(&unexpected);
-    });
+    return watchNotifications(context, [&](auto& reply) { return stream->Read(&reply); },
+                              [&](const auto& command) { return stream->Write(command); });
 }
 
-grpc::Status UiService::watchNotifications(const std::function<bool()>& readGreeting,
-                                           const std::function<bool()>& readNext)
+bool UiService::requestControl(uint64_t session, std::optional<uint64_t> ruleId, bool enable)
+{
+    std::lock_guard lock(mutex_);
+    if (!ready() || session != controls_.session || pendingControl_ || !prompts_.empty()) {
+        return false;
+    }
+    protocol::Notification command;
+    if (ruleId) {
+        const auto rule = controllableRules_.find(*ruleId);
+        if (rulesTruncated_ || rule == controllableRules_.end() || rule->second.enabled() == enable) {
+            return false;
+        }
+        command.set_type(enable ? protocol::ENABLE_RULE : protocol::DISABLE_RULE);
+        auto* replacement = command.add_rules();
+        *replacement = rule->second;
+        replacement->set_enabled(enable);
+    } else {
+        const auto state = controls_.interception;
+        if (state == Interception::Unavailable || state == (enable ? Interception::Resumed : Interception::Paused)) {
+            return false;
+        }
+        command.set_type(enable ? protocol::ENABLE_INTERCEPTION : protocol::DISABLE_INTERCEPTION);
+    }
+    command.set_id(nextCommandId++);
+    pendingControl_ = PendingControl {std::move(command), ruleId, std::chrono::steady_clock::now()};
+    controls_.busy = true;
+    controls_.notice = "Waiting for OpenSnitch to acknowledge the change...";
+    changed_.notify_all();
+    return true;
+}
+
+void UiService::finishControl(bool success)
+{
+    const auto& pending = *pendingControl_;
+    if (pending.ruleId) {
+        auto updated = std::make_shared<std::vector<RuleRow>>(*rules_);
+        auto row = std::ranges::find(*updated, *pending.ruleId, &RuleRow::id);
+        if (row != updated->end()) {
+            if (success) {
+                const bool enabled = pending.command.type() == protocol::ENABLE_RULE;
+                controllableRules_.at(row->id).set_enabled(enabled);
+                row->controllableEnabled = enabled;
+                row->state = enabled ? "Enabled | Acknowledged" : "Disabled | Acknowledged";
+            } else {
+                // A failed disk write can follow a successful in-memory change.
+                row->state = "Change failed | State unknown";
+                row->controllableEnabled.reset();
+                controllableRules_.erase(row->id);
+            }
+            rules_ = std::move(updated);
+        }
+    } else if (success) {
+        controls_.interception = pending.command.type() == protocol::ENABLE_INTERCEPTION
+            ? Interception::Resumed : Interception::Paused;
+    } else {
+        controls_.interception = Interception::Unknown;
+    }
+    controls_.notice = success ? "OpenSnitch acknowledged the change."
+                               : "OpenSnitch reported an error. Verify the current state before making more changes.";
+    controls_.busy = false;
+    pendingControl_.reset();
+}
+
+grpc::Status UiService::watchNotifications(grpc::ServerContext* context,
+                                           const std::function<bool(protocol::NotificationReply&)>& read,
+                                           const std::function<bool(const protocol::Notification&)>& write)
 {
     {
         std::lock_guard lock(mutex_);
@@ -611,7 +698,8 @@ grpc::Status UiService::watchNotifications(const std::function<bool()>& readGree
         streamStarted_ = true;
     }
 
-    if (!readGreeting()) {
+    protocol::NotificationReply reply;
+    if (!read(reply) || reply.id() != 0 || reply.code() != protocol::OK || !reply.data().empty()) {
         std::lock_guard lock(mutex_);
         settings_.reset();
         systemFirewall_.reset();
@@ -625,7 +713,41 @@ grpc::Status UiService::watchNotifications(const std::function<bool()>& readGree
         confirmReportedRequests();
     }
     changed_.notify_all();
-    const bool received = readNext();
+
+    // gRPC allows one reader and one writer. Never block the GUI or hold the
+    // service mutex during a stream write. Commands cannot cross sessions.
+    std::jthread writer([&] {
+        std::unique_lock lock(mutex_);
+        while (true) {
+            changed_.wait(lock, [&] {
+                return stopping_ || !streamReady_ || compatible_ == false ||
+                       (pendingControl_ && !pendingControl_->sent);
+            });
+            if (!ready()) {
+                return;
+            }
+            pendingControl_->sent = true;
+            const auto command = pendingControl_->command;
+            lock.unlock();
+            if (!write(command)) {
+                context->TryCancel();
+                return;
+            }
+            lock.lock();
+        }
+    });
+
+    Status status;
+    while (read(reply)) {
+        std::lock_guard lock(mutex_);
+        if (!pendingControl_ || !pendingControl_->sent || reply.id() != pendingControl_->command.id() ||
+            (reply.code() != protocol::OK && reply.code() != protocol::ERROR) ||
+            (reply.code() == protocol::OK && !reply.data().empty())) {
+            status = {StatusCode::INVALID_ARGUMENT, "Unexpected notification reply"};
+            break;
+        }
+        finishControl(reply.code() == protocol::OK);
+    }
     {
         std::lock_guard lock(mutex_);
         streamReady_ = false;
@@ -634,10 +756,7 @@ grpc::Status UiService::watchNotifications(const std::function<bool()>& readGree
         counters_.reset();
     }
     changed_.notify_all();
-
-    // This service sends no commands, so the daemon has nothing to acknowledge.
-    return received ? Status(StatusCode::INVALID_ARGUMENT, "Unexpected notification reply")
-                    : Status::OK;
+    return status;
 }
 
 grpc::Status UiService::AskRule(grpc::ServerContext* context, const protocol::Connection* request,
@@ -648,37 +767,39 @@ grpc::Status UiService::AskRule(grpc::ServerContext* context, const protocol::Co
     }
     const auto host = validReportedHost(request->dst_host()) ? request->dst_host() : std::string();
     std::unique_lock lock(mutex_);
-    if (waitForStartupVersion_ && !ready() && !startupWaiter_ && compatible_ != false && !stopping_) {
-        startupWaiter_ = true;
+    if (prompts_.size() >= promptLimit) {
+        return {StatusCode::RESOURCE_EXHAUSTED, "Too many pending connection decisions"};
+    }
+    // Each RPC owns its list entry, including while waiting for startup verification.
+    // Other requests can finish out of order without invalidating this iterator.
+    const auto pending = prompts_.insert(prompts_.end(), {
+        {nextPromptId++, request->process_path(), request->protocol(), request->dst_ip(), request->dst_port(),
+         request->user_id(), context->deadline(), host}, std::nullopt});
+    if (waitForStartupVersion_ && !ready() && compatible_ != false && !stopping_) {
         const auto limit = std::min(context->deadline(), std::chrono::system_clock::now() + 3s);
-        changed_.wait_until(lock, limit, [&] {
-            return ready() || compatible_ == false || stopping_ || context->IsCancelled();
-        });
-        startupWaiter_ = false;
+        while (!ready() && compatible_ != false && !stopping_ && !context->IsCancelled() &&
+               std::chrono::system_clock::now() < limit) {
+            changed_.wait_for(lock, 25ms);
+        }
     }
     if (!ready() || !firewallRunning_) {
+        prompts_.erase(pending);
         return {StatusCode::FAILED_PRECONDITION, "Daemon session is not ready"};
     }
-    if (prompt_) {
-        return {StatusCode::RESOURCE_EXHAUSTED, "A connection decision is pending"};
-    }
-    prompt_ = Prompt {nextPromptId++, request->process_path(), request->protocol(),
-                      request->dst_ip(), request->dst_port(), request->user_id(), context->deadline(), host};
 
     const auto live = [&] {
         return ready() && !context->IsCancelled() &&
                std::chrono::system_clock::now() < context->deadline();
     };
-    while (!decision_ && live()) {
+    while (!pending->decision && live()) {
         changed_.wait_for(lock, 25ms);
     }
-    prompt_.reset();
-    if (!live() || !decision_) {
-        decision_.reset();
+    const auto selected = pending->decision;
+    prompts_.erase(pending);
+    if (!live() || !selected) {
         return {StatusCode::CANCELLED, "Connection request is no longer active"};
     }
-    const auto decision = *decision_;
-    decision_.reset();
+    const auto& decision = *selected;
     lock.unlock();
 
     reply->set_created(QDateTime::currentSecsSinceEpoch());
@@ -692,7 +813,9 @@ grpc::Status UiService::AskRule(grpc::ServerContext* context, const protocol::Co
         match->set_operand("list");
         addPredicate(match, "process.path", request->process_path());
         addPredicate(match, "user.id", std::to_string(request->user_id()));
-        addPredicate(match, "protocol", request->protocol());
+        if (decision.scope != RuleScope::Application) {
+            addPredicate(match, "protocol", request->protocol());
+        }
         switch (decision.scope) {
         case RuleScope::ExactConnection:
             addPredicate(match, "dest.ip", request->dst_ip());
@@ -702,6 +825,10 @@ grpc::Status UiService::AskRule(grpc::ServerContext* context, const protocol::Co
             addPredicate(match, "dest.host", host, false);
             addPredicate(match, "dest.port", std::to_string(request->dst_port()));
             break;
+        case RuleScope::ProtocolPort:
+            addPredicate(match, "dest.port", std::to_string(request->dst_port()));
+            break;
+        case RuleScope::Application:
         case RuleScope::AnyDestination:
             break;
         }
@@ -783,11 +910,25 @@ UiService::State UiService::state()
 {
     std::lock_guard lock(mutex_);
     const bool live = ready();
+    auto controls = live ? controls_ : ControlState {};
+    if (live && pendingControl_ && std::chrono::steady_clock::now() - pendingControl_->started > 10s) {
+        controls.notice = "No reply from OpenSnitch. The outcome is unknown. Waiting for acknowledgment.";
+    }
+    std::vector<Prompt> prompts;
+    if (live && firewallRunning_) {
+        const auto now = std::chrono::system_clock::now();
+        for (const auto& pending : prompts_) {
+            if (!pending.decision && pending.prompt.deadline > now) {
+                prompts.push_back(pending.prompt);
+            }
+        }
+    }
     return {subscribed_, firewallRunning_, live, compatible_ == false,
-            decision_ ? std::nullopt : prompt_, live ? activity_ : nullptr,
-            compatible_ == true ? alerts_ : nullptr, live ? rules_ : nullptr, rulesTruncated_,
+            prompts.empty() ? std::nullopt : std::optional(prompts.front()), live ? activity_ : nullptr,
+            live ? alerts_ : nullptr, live ? rules_ : nullptr, rulesTruncated_,
             live ? settings_ : nullptr, live ? systemFirewall_ : nullptr, live ? counters_ : std::nullopt,
-            subscribed_ && streamReady_ && !compatible_.has_value() && !stopping_};
+            subscribed_ && streamReady_ && !compatible_.has_value() && !stopping_, std::move(controls),
+            std::move(prompts)};
 }
 
 void UiService::acceptVerifiedVersion()
@@ -800,15 +941,19 @@ void UiService::acceptVerifiedVersion()
     }
 }
 
-void UiService::decide(uint64_t id, Decision decision, Duration duration, RuleScope scope)
+bool UiService::decide(uint64_t id, Decision decision, Duration duration, RuleScope scope)
 {
     std::lock_guard lock(mutex_);
-    if (ready() && prompt_ && prompt_->id == id && !decision_ && ruleDuration(duration) &&
-        (duration == Duration::Once || prompt_->uid != std::numeric_limits<uint32_t>::max()) &&
-        validRuleScope(*prompt_, duration, scope)) {
-        decision_ = Selection {decision, duration, scope};
-        changed_.notify_one();
+    const auto pending = std::ranges::find_if(prompts_, [id](const auto& p) { return p.prompt.id == id; });
+    if (ready() && firewallRunning_ && pending != prompts_.end() && !pending->decision && ruleDuration(duration) &&
+        pending->prompt.deadline > std::chrono::system_clock::now() &&
+        (duration == Duration::Once || pending->prompt.uid != std::numeric_limits<uint32_t>::max()) &&
+        validRuleScope(pending->prompt, duration, scope)) {
+        pending->decision = Selection {decision, duration, scope};
+        changed_.notify_all();
+        return true;
     }
+    return false;
 }
 
 void UiService::clearActivity()

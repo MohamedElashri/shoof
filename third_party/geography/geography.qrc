@@ -1,0 +1,7 @@
+<RCC>
+  <qresource prefix="/geography">
+    <file>ipv4.dat</file>
+    <file>ipv6.dat</file>
+    <file>world.dat</file>
+  </qresource>
+</RCC>

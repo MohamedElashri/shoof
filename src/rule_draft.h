@@ -1,5 +1,7 @@
 #pragma once
 
+#include "rule_scope.h"
+
 #include <QByteArray>
 #include <QString>
 
@@ -10,6 +12,7 @@ struct RuleDraft {
     QString address;
     QString port;
     bool allow = false;
+    RuleScope scope = RuleScope::ExactConnection;
 };
 
 struct RuleDraftResult {

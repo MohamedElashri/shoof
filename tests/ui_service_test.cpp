@@ -47,7 +47,8 @@ void requireSettings(const UiService::State& state, const DaemonSettings& expect
 }
 
 grpc::Status ask(protocol::UI::Stub& stub, protocol::Rule& rule,
-                 std::chrono::milliseconds timeout = 3s, uint32_t uid = 1000, std::string host = {})
+                 std::chrono::milliseconds timeout = 3s, uint32_t uid = 1000, std::string host = {},
+                 grpc::ClientContext* client = nullptr)
 {
     protocol::Connection request;
     request.set_process_path("/usr/bin/example");
@@ -57,21 +58,30 @@ grpc::Status ask(protocol::UI::Stub& stub, protocol::Rule& rule,
     request.set_dst_ip("192.0.2.2");
     request.set_dst_host(std::move(host));
     request.set_dst_port(8080);
-    grpc::ClientContext context;
+    grpc::ClientContext local;
+    auto& context = client ? *client : local;
     context.set_deadline(std::chrono::system_clock::now() + timeout);
     return stub.AskRule(&context, request, &rule);
 }
 
-Prompt waitForPrompt(UiService& service)
+std::vector<Prompt> waitForPrompts(UiService& service, size_t count)
 {
     const auto until = std::chrono::steady_clock::now() + 2s;
     do {
-        if (const auto prompt = service.state().prompt) {
-            return *prompt;
+        const auto state = service.state();
+        if (state.prompts.size() == count) {
+            require(count ? state.prompt && state.prompt->id == state.prompts.front().id : !state.prompt,
+                    "The default prompt must follow the first live request");
+            return state.prompts;
         }
-        std::this_thread::sleep_for(10ms);
+        std::this_thread::sleep_for(1ms);
     } while (std::chrono::steady_clock::now() < until);
-    throw std::runtime_error("Expected an eligible prompt");
+    throw std::runtime_error("Unexpected number of pending requests");
+}
+
+Prompt waitForPrompt(UiService& service)
+{
+    return waitForPrompts(service, 1).front();
 }
 
 void exerciseTemporaryRules(UiService& service, protocol::UI::Stub& stub, const protocol::Operator& exactMatch)
@@ -120,6 +130,8 @@ void exerciseRuleScopes(UiService& service, protocol::UI::Stub& stub, const prot
         std::pair{RuleScope::ReportedHost, "api.Example.test"},
         std::pair{RuleScope::ReportedHost, "internal"},
         std::pair{RuleScope::AnyDestination, "api.Example.test"},
+        std::pair{RuleScope::ProtocolPort, "api.Example.test"},
+        std::pair{RuleScope::Application, "api.Example.test"},
     };
     for (const auto& [scope, host] : choices) {
         protocol::Rule reply;
@@ -138,6 +150,10 @@ void exerciseRuleScopes(UiService& service, protocol::UI::Stub& stub, const prot
             destination->set_operand("dest.host");
             destination->set_data(host);
             destination->set_sensitive(false);
+        } else if (scope == RuleScope::ProtocolPort) {
+            expected.mutable_list()->DeleteSubrange(3, 1);
+        } else if (scope == RuleScope::Application) {
+            expected.mutable_list()->DeleteSubrange(2, 3);
         } else {
             expected.mutable_list()->DeleteSubrange(3, 2);
         }
@@ -151,13 +167,56 @@ void exerciseRuleScopes(UiService& service, protocol::UI::Stub& stub, const prot
         auto result = std::async(std::launch::async, [&] { return ask(stub, reply, 3s, 1000, invalid); });
         const auto prompt = waitForPrompt(service);
         require(prompt.host.empty(), "An invalid hostname was offered as a rule scope");
-        service.decide(prompt.id, Decision::Allow, Duration::FiveMinutes, RuleScope::ReportedHost);
+        require(!service.decide(prompt.id, Decision::Allow, Duration::FiveMinutes, RuleScope::ReportedHost),
+                "A rejected hostname selection should not dismiss the prompt");
         require(service.state().prompt.has_value(), "An invalid hostname was accepted as a rule scope");
-        service.decide(prompt.id, Decision::Deny, Duration::FiveMinutes);
+        require(service.decide(prompt.id, Decision::Deny, Duration::FiveMinutes),
+                "A valid exact selection did not release its prompt");
         require(result.get().ok() && reply.operator_().SerializeAsString() == exactMatch.SerializeAsString(),
                 "Unavailable host scope changed a subsequent exact rule");
     }
     require(service.state().rules == inventory, "A temporary scope decision changed permanent requests");
+}
+
+void exerciseConcurrentPrompts(UiService& service, protocol::UI::Stub& stub, uint64_t first,
+                               const protocol::PingRequest& ping)
+{
+    protocol::Rule duplicate, cancelled, other, overloaded;
+    auto same = std::async(std::launch::async, [&] { return ask(stub, duplicate); });
+    const auto second = waitForPrompts(service, 2).back().id;
+    grpc::ClientContext client;
+    auto cancel = std::async(std::launch::async, [&] { return ask(stub, cancelled, 3s, 1001, {}, &client); });
+    const auto third = waitForPrompts(service, 3).back().id;
+    auto last = std::async(std::launch::async, [&] { return ask(stub, other, 3s, 1002, "other.test"); });
+    const auto full = waitForPrompts(service, 4);
+    require(first != second && full[0].id == first && full[1].id == second && full[2].id == third &&
+                full[2].uid == 1001 && full[3].uid == 1002 && full[3].host == "other.test",
+            "Concurrent requests were merged or reordered");
+    require(ask(stub, overloaded).error_code() == grpc::StatusCode::RESOURCE_EXHAUSTED &&
+                overloaded.action().empty(), "The fifth pending request must fail without a decision");
+    grpc::ClientContext duringPrompt;
+    duringPrompt.set_deadline(std::chrono::system_clock::now() + 1s);
+    protocol::PingReply whilePending;
+    require(stub.Ping(&duringPrompt, ping, &whilePending).ok() && whilePending.id() == ping.id(),
+            "Heartbeat did not complete with four pending requests");
+
+    client.TryCancel();
+    require(cancel.get().error_code() == grpc::StatusCode::CANCELLED && cancelled.action().empty(),
+            "A cancelled request received a decision");
+    const auto remaining = waitForPrompts(service, 3);
+    require(remaining[0].id == first && remaining[1].id == second && remaining[2].id == full[3].id,
+            "Cancellation disturbed the other requests");
+    service.decide(third, Decision::Allow, Duration::Permanent);
+    service.decide(full[3].id, Decision::Deny, Duration::UntilRestart, RuleScope::ReportedHost);
+    require(last.get().ok() && other.action() == "deny" && other.duration() == "until restart" &&
+                other.operator_().list_size() == 5 && other.operator_().list(1).data() == "1002" &&
+                other.operator_().list(3).data() == "other.test",
+            "An out-of-order decision used a different request's conditions");
+    service.decide(second, Decision::Allow, Duration::Once);
+    service.decide(second, Decision::Deny, Duration::Permanent);
+    require(same.get().ok() && duplicate.action() == "allow" && duplicate.duration() == "once" &&
+                waitForPrompt(service).id == first && !service.requestControl(service.state().controls.session, {}, false),
+            "A duplicate decision changed the original request or released its control guard");
 }
 
 void exercise(UiService& service, protocol::UI::Stub& stub, std::array<uint64_t, 3>& ruleIds,
@@ -215,6 +274,8 @@ void exercise(UiService& service, protocol::UI::Stub& stub, std::array<uint64_t,
     protocol::Rule permanent;
     auto result = std::async(std::launch::async, [&] { return ask(stub, permanent); });
     const auto prompt = waitForPrompt(service);
+    require(!service.requestControl(service.state().controls.session, {}, false),
+            "A global pause overlapped a pending connection decision");
     const auto reportedRules = service.state().rules;
     require(reportedRules && reportedRules->size() == 2 && reportedRules->front().name == "duplicate" &&
                 reportedRules->back().name == "duplicate" && reportedRules->front().id != 0 &&
@@ -225,14 +286,7 @@ void exercise(UiService& service, protocol::UI::Stub& stub, std::array<uint64_t,
                 std::ranges::any_of(*reportedRules, [](const auto& row) {
                     return !row.usesList && row.match == "process.command (value hidden)";
                 }), "Rule classification changed a command predicate's redaction");
-    protocol::Rule overloaded;
-    require(ask(stub, overloaded).error_code() == grpc::StatusCode::RESOURCE_EXHAUSTED,
-            "An outstanding decision did not bound concurrent prompts");
-    grpc::ClientContext duringPrompt;
-    duringPrompt.set_deadline(std::chrono::system_clock::now() + 1s);
-    protocol::PingReply whilePending;
-    require(stub.Ping(&duringPrompt, ping, &whilePending).ok() && whilePending.id() == 21,
-            "Heartbeat did not complete while a user decision was pending");
+    exerciseConcurrentPrompts(service, stub, prompt.id, ping);
     service.decide(prompt.id + 1, Decision::Allow, Duration::Permanent);
     require(service.state().prompt.has_value(), "A stale prompt ID resolved the active request");
     service.decide(prompt.id, Decision::Deny, Duration::Permanent);
@@ -266,6 +320,8 @@ void exercise(UiService& service, protocol::UI::Stub& stub, std::array<uint64_t,
                 status.rules->front().state == "Requested; awaiting daemon report",
             "A sent request was presented as a verified rule");
     const auto& pending = status.rules->front();
+    require(pending.summary == "example to 192.0.2.2 over TCP port 8080 (UID 1000)",
+            "The readable rule match lost an exact condition");
     require(containsText(pending.details, "Requested conditions") && !containsText(pending.details, "Reported conditions") &&
                 containsText(pending.details, "process.path simple /usr/bin/example (case-sensitive)"),
             "The locally requested rule was displayed as a reported condition");
@@ -277,15 +333,19 @@ void exercise(UiService& service, protocol::UI::Stub& stub, std::array<uint64_t,
     exerciseTemporaryRules(service, stub, match);
     exerciseRuleScopes(service, stub, match);
 
-    protocol::Rule expired;
-    const auto expiry = ask(stub, expired, 100ms).error_code();
+    protocol::Rule survivor, expired;
+    auto waiting = std::async(std::launch::async, [&] { return ask(stub, survivor); });
+    const auto survivorId = waitForPrompt(service).id;
+    auto expiring = std::async(std::launch::async, [&] { return ask(stub, expired, 200ms); });
+    const auto expiredId = waitForPrompts(service, 2).back().id;
+    const auto expiry = expiring.get().error_code();
     require((expiry == grpc::StatusCode::DEADLINE_EXCEEDED || expiry == grpc::StatusCode::CANCELLED) &&
                 expired.action().empty(), "An expired request produced a decision");
-    const auto clearBy = std::chrono::steady_clock::now() + 1s;
-    while (service.state().prompt && std::chrono::steady_clock::now() < clearBy) {
-        std::this_thread::sleep_for(10ms);
-    }
-    require(!service.state().prompt, "An expired prompt was left pending");
+    service.decide(expiredId, Decision::Allow, Duration::Permanent);
+    require(waitForPrompt(service).id == survivorId, "A timeout or late decision affected another pending request");
+    service.decide(survivorId, Decision::Deny, Duration::Once);
+    require(waiting.get().ok() && survivor.action() == "deny" && !service.state().prompt &&
+                service.state().prompts.empty(), "An expired prompt was left pending");
 
     protocol::Alert alert;
     alert.set_id(73);
@@ -330,16 +390,26 @@ void exercise(UiService& service, protocol::UI::Stub& stub, std::array<uint64_t,
     protocol::Rule abandoned;
     auto abandonedResult = std::async(std::launch::async, [&] { return ask(stub, abandoned); });
     abandonedId = waitForPrompt(service).id;
+    protocol::Rule concurrent;
+    auto concurrentResult = std::async(std::launch::async, [&] { return ask(stub, concurrent); });
+    waitForPrompts(service, 2);
     streamContext.TryCancel();
     stream->Finish();
     require(abandonedResult.get().error_code() == grpc::StatusCode::CANCELLED && abandoned.action().empty(),
             "The closed session resolved a pending request");
+    require(concurrentResult.get().error_code() == grpc::StatusCode::CANCELLED &&
+                concurrent.action().empty() && service.state().prompts.empty(),
+            "A second request outlived its notification stream");
     const auto disconnectBy = std::chrono::steady_clock::now() + 1s;
     while (service.state().settings && std::chrono::steady_clock::now() < disconnectBy) {
         std::this_thread::sleep_for(1ms);
     }
     require(!service.state().settings, "Settings outlived the cancelled notification stream");
     require(!service.state().counters, "Counters outlived the cancelled notification stream");
+    require(!service.state().alerts, "Alerts outlived the cancelled notification stream");
+    grpc::ClientContext lateAlert;
+    require(stub.PostAlert(&lateAlert, alert, &receipt).ok() && receipt.id() == 73 && !service.state().alerts,
+            "An alert after disconnect reappeared outside the verified session");
 }
 
 void exerciseRuleReadback(UiService& service, protocol::UI::Stub& stub, const protocol::ClientConfig& config,
@@ -860,6 +930,9 @@ void exerciseVerifiedStartup(UiService& service, protocol::UI::Stub& stub)
     require(decision.get().ok() && reply.action() == "deny" && reply.duration() == "once",
             "The verified daemon could not receive its first decision before a heartbeat");
 
+    protocol::Rule revoked;
+    auto active = std::async(std::launch::async, [&] { return ask(stub, revoked); });
+    const auto revokedId = waitForPrompt(service).id;
     protocol::PingRequest ping;
     ping.mutable_stats()->set_daemon_version("unexpected");
     grpc::ClientContext heartbeat;
@@ -868,6 +941,9 @@ void exerciseVerifiedStartup(UiService& service, protocol::UI::Stub& stub)
                 service.state().incompatible && !service.state().ready &&
                 ask(stub, reply).error_code() == grpc::StatusCode::FAILED_PRECONDITION,
             "A later heartbeat could not revoke an incompatible startup identity");
+    service.decide(revokedId, Decision::Allow, Duration::Once);
+    require(active.get().error_code() == grpc::StatusCode::CANCELLED && revoked.action().empty() &&
+                service.state().prompts.empty(), "Version rejection did not revoke the pending request");
 }
 
 void exerciseDelayedStartupVerification(UiService& service, protocol::UI::Stub& stub)
@@ -884,15 +960,132 @@ void exerciseDelayedStartupVerification(UiService& service, protocol::UI::Stub& 
         stream->Finish();
     });
     require(stream->Write(protocol::NotificationReply()), "Could not greet the delayed verification stream");
-    protocol::Rule reply;
+    protocol::Rule reply, second;
     auto result = std::async(std::launch::async, [&] { return ask(stub, reply); });
-    require(result.wait_for(50ms) == std::future_status::timeout && !service.state().prompt,
+    auto concurrent = std::async(std::launch::async, [&] { return ask(stub, second, 3s, 1001); });
+    require(result.wait_for(50ms) == std::future_status::timeout &&
+                concurrent.wait_for(0ms) == std::future_status::timeout &&
+                !service.state().prompt && service.state().prompts.empty(),
             "The cold-start request fell back or prompted before verification");
     service.acceptVerifiedVersion();
-    const auto prompt = waitForPrompt(service);
-    service.decide(prompt.id, Decision::Deny, Duration::Once);
-    require(result.get().ok() && reply.action() == "deny",
+    const auto prompts = waitForPrompts(service, 2);
+    service.decide(prompts.front().id, Decision::Deny, Duration::Once);
+    require(waitForPrompt(service).id == prompts.back().id, "The next startup request was lost");
+    service.decide(prompts.back().id, Decision::Deny, Duration::Once);
+    require(result.get().ok() && reply.action() == "deny" && concurrent.get().ok() && second.action() == "deny",
             "A stock startup request did not survive the verification window");
+
+    protocol::Rule stopped;
+    auto pending = std::async(std::launch::async, [&] { return ask(stub, stopped); });
+    const auto id = waitForPrompt(service).id;
+    service.stop();
+    service.decide(id, Decision::Allow, Duration::Once);
+    require(pending.get().error_code() == grpc::StatusCode::CANCELLED &&
+                stopped.action().empty() && service.state().prompts.empty(),
+            "A late decision survived service shutdown");
+}
+
+UiService::State waitForControl(UiService& service)
+{
+    const auto until = std::chrono::steady_clock::now() + 2s;
+    do {
+        const auto state = service.state();
+        if (state.ready && !state.controls.busy) {
+            return state;
+        }
+        std::this_thread::sleep_for(1ms);
+    } while (std::chrono::steady_clock::now() < until);
+    throw std::runtime_error("Expected a ready control stream");
+}
+
+void exerciseControls(UiService& service, protocol::UI::Stub& stub)
+{
+    protocol::ClientConfig config;
+    config.set_isfirewallrunning(true);
+    auto* sample = config.add_rules();
+    sample->set_name("app");
+    sample->set_created(123);
+    sample->set_description("example");
+    sample->set_action("allow");
+    sample->set_duration("until restart");
+    sample->set_precedence(true);
+    sample->set_enabled(true);
+    sample->set_nolog(true);
+    auto* op = sample->mutable_operator_();
+    op->set_type("simple");
+    op->set_sensitive(true);
+    op->set_operand("process.path");
+    op->set_data("/usr/bin/example");
+    for (const auto* name : {"duplicate", "duplicate", "malformed", "timer", "unsafe/path"}) {
+        auto* rule = config.add_rules();
+        *rule = *sample;
+        rule->set_name(name);
+    }
+    config.mutable_rules(3)->mutable_operator_()->set_type("list");
+    config.mutable_rules(4)->set_duration("5m");
+
+    grpc::ClientContext subscribe;
+    protocol::ClientConfig response;
+    require(stub.Subscribe(&subscribe, config, &response).ok(), "Control subscription failed");
+    grpc::ClientContext context;
+    context.set_deadline(std::chrono::system_clock::now() + 3s);
+    auto stream = stub.Notifications(&context);
+    require(!service.requestControl(0, {}, false) && stream->Write(protocol::NotificationReply()),
+            "Controls require a verified notification stream");
+    const auto initial = waitForControl(service);
+    const auto session = initial.controls.session;
+    const auto id = initial.rules->front().id;
+    require(session && initial.controls.interception == Interception::Unknown &&
+                initial.rules->front().controllableEnabled == true &&
+                !service.requestControl(session + 1, {}, false) && !service.requestControl(session, id, true),
+            "Wrong initial interception state, stale session or duplicate request accepted");
+    for (const auto& row : *initial.rules) {
+        if (row.id != id) {
+            require(!row.controllableEnabled && !service.requestControl(session, row.id, false),
+                    "Unsafe, duplicate or expiring rule was editable");
+        }
+    }
+
+    protocol::Notification command;
+    protocol::NotificationReply reply;
+    for (bool enable : {false, true}) {
+        require(service.requestControl(session, {}, enable) && stream->Read(&command) &&
+                    command.type() == (enable ? protocol::ENABLE_INTERCEPTION : protocol::DISABLE_INTERCEPTION) &&
+                    command.rules().empty() && command.id() && command.id() != reply.id() &&
+                    service.state().controls.busy && !service.requestControl(session, id, false),
+                "Expected one interception request and no overlapping changes");
+        reply.set_id(command.id());
+        require(stream->Write(reply) && waitForControl(service).controls.interception ==
+                    (enable ? Interception::Resumed : Interception::Paused) &&
+                    !service.requestControl(session, {}, enable),
+                "Interception acknowledgment did not guard against duplicate changes");
+    }
+    require(service.requestControl(session, id, false) && stream->Read(&command) &&
+                command.type() == protocol::DISABLE_RULE && command.rules_size() == 1 &&
+                service.state().rules == initial.rules, "Disabling a rule changed state before acknowledgment");
+    auto expected = *sample;
+    expected.set_enabled(false);
+    require(command.rules(0).SerializeAsString() == expected.SerializeAsString(),
+            "Toggling changed the full rule beyond its enabled flag");
+    reply.set_id(command.id());
+    require(stream->Write(reply) && waitForControl(service).rules->front().controllableEnabled == false,
+            "Acknowledged disable was lost");
+    require(service.requestControl(session, id, true) && stream->Read(&command) &&
+                command.type() == protocol::ENABLE_RULE, "Expected an enable command");
+    reply.set_id(command.id());
+    reply.set_code(protocol::ERROR);
+    reply.set_data("untrusted daemon message");
+    require(stream->Write(reply), "Failed to send daemon error");
+    const auto failed = waitForControl(service);
+    require(!failed.rules->front().controllableEnabled &&
+                !containsText(failed.controls.notice, "untrusted") && !service.requestControl(session, id, true),
+            "Failed replacement was trusted or leaked raw error text");
+    require(service.requestControl(session, {}, false) && stream->Read(&command), "Expected pause after rule error");
+    reply.Clear();
+    reply.set_id(command.id() + 1);
+    require(stream->Write(reply) && stream->Finish().error_code() == grpc::StatusCode::INVALID_ARGUMENT &&
+                !service.state().ready && !service.requestControl(session, {}, true),
+            "A mismatched acknowledgment retained active controls");
 }
 
 void exerciseUbuntuDaemonProtocol()
@@ -918,6 +1111,8 @@ void exerciseUbuntuDaemonProtocol()
     auto* inventoryRule = config.add_rules();
     inventoryRule->set_name("existing-compound");
     inventoryRule->set_action("deny");
+    inventoryRule->set_duration("always");
+    inventoryRule->set_precedence(true);
     auto* existingMatch = inventoryRule->mutable_operator_();
     existingMatch->set_type("list");
     existingMatch->set_operand("list");
@@ -931,6 +1126,7 @@ void exerciseUbuntuDaemonProtocol()
     require(!service.state().ready, "Legacy version proof skipped the notification greeting");
 
     grpc::ClientContext streamContext;
+    streamContext.set_deadline(std::chrono::system_clock::now() + 4s);
     auto stream = stub->Notifications(&streamContext);
     const auto closeStream = qScopeGuard([&] {
         streamContext.TryCancel();
@@ -955,6 +1151,28 @@ void exerciseUbuntuDaemonProtocol()
         std::this_thread::sleep_for(1ms);
     }
     require(service.state().ready, "Verified legacy startup waited for a heartbeat");
+    const auto initial = service.state();
+    const auto sessionId = initial.controls.session;
+    const auto ruleId = initial.rules->front().id;
+    require(initial.controls.interception == Interception::Unavailable &&
+                !service.requestControl(sessionId, {}, false) && !service.requestControl(sessionId, {}, true),
+            "Legacy firewall unload/load must never be used for application filtering");
+    for (bool enable : {true, false}) {
+        require(service.requestControl(sessionId, ruleId, enable), "Legacy toggle was refused");
+        shoof_legacy::Notification command;
+        require(stream->Read(&command) && command.id() &&
+                    command.type() == (enable ? shoof_legacy::ENABLE_RULE : shoof_legacy::DISABLE_RULE) &&
+                    command.rules_size() == 1, "Expected only an individual legacy rule action");
+        const auto& rule = command.rules(0);
+        require(rule.enabled() == enable && rule.name() == inventoryRule->name() && rule.precedence() &&
+                    rule.duration() == "always" && rule.action() == "deny" &&
+                    rule.operator_().SerializeAsString() == existingMatch->SerializeAsString(),
+                "Legacy toggle lost rule conditions or flags");
+        shoof_legacy::NotificationReply ack;
+        ack.set_id(command.id());
+        require(stream->Write(ack) && waitForControl(service).rules->front().controllableEnabled == enable,
+                "The legacy toggle acknowledgment did not update the selected rule");
+    }
     shoof_legacy::Rule once;
     auto result = std::async(std::launch::async, [&] { return askLegacy(once); });
     service.decide(waitForPrompt(service).id, Decision::Deny, Duration::Once);
@@ -985,6 +1203,34 @@ void exerciseUbuntuDaemonProtocol()
     }
     require(containsText(service.state().rules->front().match, "dest.port"),
             "Legacy compound rules lost their visible conditions");
+
+    connection.set_dst_host("api.example.org");
+    for (const auto scope : {RuleScope::ExactConnection, RuleScope::ReportedHost, RuleScope::ProtocolPort,
+                             RuleScope::AnyDestination, RuleScope::Application}) {
+        shoof_legacy::Rule session;
+        result = std::async(std::launch::async, [&] { return askLegacy(session); });
+        service.decide(waitForPrompt(service).id, Decision::Allow, Duration::UntilRestart, scope);
+        require(result.get().ok() && session.enabled() && session.action() == "allow" &&
+                    session.duration() == "until restart" && session.operator_().type() == "list",
+                "Ubuntu must receive an enabled rule until OpenSnitch restarts");
+        auto expectedConditions = conditions;
+        if (scope == RuleScope::ReportedHost) {
+            expectedConditions[3] = QJsonObject {
+                {"type", "simple"}, {"operand", "dest.host"}, {"data", "api.example.org"}, {"sensitive", false},
+            };
+        } else if (scope != RuleScope::ExactConnection) {
+            expectedConditions.removeAt(3);
+            if (scope != RuleScope::ProtocolPort) {
+                expectedConditions.removeLast();
+            }
+            if (scope == RuleScope::Application) {
+                expectedConditions.removeLast();
+            }
+        }
+        require(QJsonDocument::fromJson(QByteArray::fromStdString(session.operator_().data())).array() ==
+                    expectedConditions,
+                "Ubuntu rule conditions differ from the selected scope");
+    }
 
     shoof_legacy::PingRequest ping;
     ping.set_id(17);
@@ -1017,6 +1263,11 @@ void withService(Exercise run, UiService::RuleRequests& requests, bool verifiedV
 {
     UiService service(requests, verifiedVersion, waitForStartupVersion, version);
     grpc::ServerBuilder builder;
+    grpc::ResourceQuota quota("opensnitch-test");
+    quota.Resize(32 * 1024 * 1024).SetMaxThreads(8);
+    builder.SetResourceQuota(quota);
+    builder.SetSyncServerOption(grpc::ServerBuilder::SyncServerOption::MIN_POLLERS, 2);
+    builder.SetSyncServerOption(grpc::ServerBuilder::SyncServerOption::MAX_POLLERS, 4);
     builder.RegisterService(&service);
     auto server = builder.BuildAndStart();
     require(server != nullptr, "Could not start the in-process UI service");
@@ -1042,6 +1293,10 @@ int main()
 {
     try {
         exerciseUbuntuDaemonProtocol();
+        for (const auto version : {DaemonVersion::Upstream17, DaemonVersion::Upstream18}) {
+            UiService::RuleRequests controls;
+            withService(exerciseControls, controls, true, false, version);
+        }
         UiService::RuleRequests upstream17Requests;
         withService([](auto& service, auto& stub) {
             protocol::PingRequest ping;

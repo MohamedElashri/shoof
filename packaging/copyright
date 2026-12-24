@@ -26,3 +26,15 @@ License: GPL-3+
 
 License: GPL-3
  The full license text is in /usr/share/common-licenses/GPL-3.
+
+Files: third_party/geography/ipv*.dat
+Copyright: DB-IP
+License: CC-BY-4.0
+ https://creativecommons.org/licenses/by/4.0/
+Comment: IP geolocation by DB-IP, https://db-ip.com/
+ December 2026 IP to Country Lite, converted to compressed indexes.
+
+Files: third_party/geography/world.dat
+Copyright: Natural Earth
+License: public-domain
+ https://www.naturalearthdata.com/about/terms-of-use/

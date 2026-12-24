@@ -4,7 +4,6 @@
 #include <QFont>
 #include <QIcon>
 #include <QPainter>
-#include <QPainterPath>
 #include <QPalette>
 #include <QPixmap>
 
@@ -14,47 +13,29 @@ const QColor accent("#344b9e");
 
 QIcon shoofIcon(bool pending)
 {
-    QIcon icon;
-    for (const int size : {22, 32, 48, 64}) {
-        QPixmap pixmap(size, size);
-        pixmap.fill(Qt::transparent);
+    QPixmap pixmap(":/icons/shoof.png");
+    if (pending) {
         QPainter painter(&pixmap);
         painter.setRenderHint(QPainter::Antialiasing);
-        painter.scale(size / 24.0, size / 24.0);
-        painter.setPen(Qt::NoPen);
-        painter.setBrush(accent);
-        painter.drawRoundedRect(QRectF(1, 1, 22, 22), 6, 6);
-        QPainterPath eye;
-        eye.moveTo(4.5, 12);
-        eye.cubicTo(8.5, 6, 15.5, 6, 19.5, 12);
-        eye.cubicTo(15.5, 18, 8.5, 18, 4.5, 12);
-        painter.setPen(QPen(Qt::white, 1.5));
-        painter.setBrush(Qt::NoBrush);
-        painter.drawPath(eye);
-        painter.setPen(Qt::NoPen);
-        painter.setBrush(Qt::white);
-        painter.drawEllipse(QPointF(12, 12), 2.2, 2.2);
-        if (pending) {
-            painter.setBrush(QColor("#ffce78"));
-            painter.setPen(QPen(Qt::white, 1));
-            painter.drawEllipse(QPointF(18.5, 5.5), 3.2, 3.2);
-        }
-        painter.end();
-        icon.addPixmap(pixmap);
+        painter.scale(pixmap.width() / 64.0, pixmap.height() / 64.0);
+        painter.setBrush(QColor("#ffce78"));
+        painter.setPen(QPen(Qt::white, 2.5));
+        painter.drawEllipse(QPointF(51, 13), 7.5, 7.5);
     }
-    return icon;
+    return QIcon(pixmap);
 }
 
-void applyAppearance(QApplication& app)
+void applyAppearance(QApplication& app, bool dark)
 {
-    const bool dark = app.palette().color(QPalette::Window).lightness() < 128;
-    app.setStyle("Fusion");
+    if (app.styleSheet().isEmpty()) {
+        app.setStyle("Fusion");
+    }
     auto palette = app.palette();
-    const QColor canvas(dark ? "#1b2030" : "#f1f3f9");
+    const QColor canvas(dark ? "#1b2030" : "#f4f6fb");
     const QColor surface(dark ? "#242b3e" : "#ffffff");
     const QColor ink(dark ? "#eff2ff" : "#1d2944");
     const QColor muted(dark ? "#bec9e5" : "#485779");
-    const QColor edge(dark ? "#59678a" : "#a5b1cd");
+    const QColor edge(dark ? "#59678a" : "#c3cde0");
     const QColor subtle(dark ? "#2e374e" : "#eef1fa");
     palette.setColor(QPalette::Window, canvas);
     palette.setColor(QPalette::Base, surface);
@@ -111,7 +92,23 @@ void applyAppearance(QApplication& app)
             min-height: 20px;
             padding: 4px 8px;
         }
-        QComboBox { padding-right: 22px; }
+        QComboBox {
+            color: palette(text);
+            padding-right: 22px;
+            combobox-popup: 0;
+        }
+        QComboBox QAbstractItemView, QMenu {
+            background: palette(base);
+            color: palette(text);
+            border: 1px solid palette(mid);
+            selection-background-color: palette(highlight);
+            selection-color: palette(highlighted-text);
+        }
+        QComboBox QAbstractItemView::item { padding: 5px 8px; }
+        QComboBox QAbstractItemView::item:selected, QMenu::item:selected {
+            background: palette(highlight);
+            color: palette(highlighted-text);
+        }
         QTreeView, QTableView, QPlainTextEdit {
             background: palette(base);
             border: 1px solid palette(mid);
@@ -130,17 +127,48 @@ void applyAppearance(QApplication& app)
             padding: 6px;
             font-weight: 600;
         }
-        QTabWidget::pane { border: 0; border-top: 1px solid palette(mid); }
-        QTabBar::tab {
-            color: %2;
-            padding: 8px 11px;
-            border-bottom: 3px solid transparent;
+        QTabWidget::pane { border: 0; }
+        QPushButton[nav="true"] { border-color: transparent; padding: 5px 13px; font-weight: 600; }
+        QPushButton[nav="true"]:hover, QPushButton[nav="true"]:checked {
+            color: %1;
+            background: palette(alternate-base);
         }
-        QTabBar::tab:hover { background: palette(alternate-base); }
-        QTabBar::tab:selected {
-            border-color: %1;
-            color: palette(window-text);
+        QPushButton#moreViews { padding-right: 22px; }
+        QPushButton#showPending, QPushButton#pendingRequests {
+            background: palette(highlight);
+            color: palette(highlighted-text);
             font-weight: 600;
+        }
+        QLabel[heading="true"] { font-weight: 600; }
+        QTreeWidget#monitorConnections::item { padding: 7px 5px; }
+        QTreeWidget#monitorConnections::item:selected {
+            background: %3;
+            color: palette(text);
+        }
+        QTextBrowser#monitorDetails {
+            background: palette(base);
+            border: 1px solid palette(mid);
+            border-radius: 7px;
+        }
+        QToolButton#broaderRules, QToolButton#technicalDetails {
+            border-color: transparent;
+            color: %1;
+            padding: 3px 4px;
+            background: transparent;
+        }
+        QToolButton#broaderRules:focus, QToolButton#technicalDetails:focus,
+        QToolButton#broaderRules:hover, QToolButton#technicalDetails:hover {
+            border-color: %1;
+            background: palette(alternate-base);
+        }
+        QFrame#promptActions {
+            background: palette(window);
+            border-top: 1px solid palette(mid);
+        }
+        QFrame#addressChangeNotice {
+            border-left: 3px solid %1;
+            background: palette(alternate-base);
+            border-radius: 5px;
         }
         QDialog#connectionPrompt { background: palette(base); }
         QFrame#connectionSummary {
@@ -193,6 +221,6 @@ void applyAppearance(QApplication& app)
             color: palette(window-text);
         }
         QDialog#connectionPrompt QPushButton[decision="deny"]:hover { background: palette(window); }
-    )").arg(dark ? "#acbaff" : accent.name(), muted.name());
+    )").arg(dark ? "#acbaff" : accent.name(), muted.name(), dark ? "#364976" : "#e0eaff");
     app.setStyleSheet(style);
 }

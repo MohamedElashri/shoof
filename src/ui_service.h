@@ -2,21 +2,23 @@
 
 #include "daemon_version.h"
 #include "dashboard_data.h"
+#include "rule_scope.h"
 #include "ui.grpc.pb.h"
 
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 enum class Decision { Allow, Deny };
 enum class Duration { Once, FiveMinutes, OneHour, UntilRestart, Permanent };
-enum class RuleScope { ExactConnection, ReportedHost, AnyDestination };
 
 struct Prompt {
     uint64_t id;
@@ -55,13 +57,16 @@ public:
         std::shared_ptr<const SystemFirewallSnapshot> systemFirewall;
         std::optional<DaemonCounters> counters;
         bool waitingForVersion = false;
+        ControlState controls;
+        std::vector<Prompt> prompts;
     };
 
     State state();
     void acceptVerifiedVersion();
-    void decide(uint64_t id, Decision decision, Duration duration,
+    bool decide(uint64_t id, Decision decision, Duration duration,
                 RuleScope scope = RuleScope::ExactConnection);
     void clearActivity();
+    bool requestControl(uint64_t session, std::optional<uint64_t> ruleId, bool enable);
     void stop();
 
 private:
@@ -78,8 +83,10 @@ private:
     grpc::Status AskRule(grpc::ServerContext*, const protocol::Connection*, protocol::Rule*) override;
     grpc::Status PostAlert(grpc::ServerContext*, const protocol::Alert*, protocol::MsgResponse*) override;
 
-    grpc::Status watchNotifications(const std::function<bool()>& readGreeting,
-                                    const std::function<bool()>& readNext);
+    grpc::Status watchNotifications(grpc::ServerContext* context,
+                                    const std::function<bool(protocol::NotificationReply&)>& read,
+                                    const std::function<bool(const protocol::Notification&)>& write);
+    void finishControl(bool success);
     bool ready() const;
     void confirmReportedRequests();
 
@@ -88,9 +95,22 @@ private:
         Duration duration;
         RuleScope scope;
     };
+    struct PendingPrompt {
+        Prompt prompt;
+        std::optional<Selection> decision;
+    };
 
     std::mutex mutex_;
     std::condition_variable changed_;
+    struct PendingControl {
+        protocol::Notification command;
+        std::optional<uint64_t> ruleId;
+        std::chrono::steady_clock::time_point started;
+        bool sent = false;
+    };
+    ControlState controls_;
+    std::optional<PendingControl> pendingControl_;
+    std::unordered_map<uint64_t, protocol::Rule> controllableRules_;
     RuleRequests& ruleRequests_;
     const bool waitForStartupVersion_;
     const DaemonVersion version_;
@@ -100,10 +120,8 @@ private:
     bool streamStarted_ = false;
     bool streamReady_ = false;
     bool stopping_ = false;
-    bool startupWaiter_ = false;
     std::optional<bool> compatible_;
-    std::optional<Prompt> prompt_;
-    std::optional<Selection> decision_;
+    std::list<PendingPrompt> prompts_;
     std::optional<uint64_t> lastPing_;
     std::optional<uint64_t> lastCounterPing_;
     uint64_t activityGeneration_ = 0;

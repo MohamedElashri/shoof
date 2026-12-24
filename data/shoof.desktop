@@ -4,6 +4,6 @@ Name=shoof
 Comment=OpenSnitch application firewall frontend
 Exec=shoof
 TryExec=shoof
-Icon=security-high
+Icon=shoof
 Terminal=false
 Categories=Network;

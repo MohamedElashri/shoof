@@ -1,6 +1,8 @@
 # Build and release
 
-Build with a C++20 compiler, CMake, Ninja, Qt 6 Widgets and D-Bus, SQLite, Protobuf, and gRPC C++ tools. A [GitHub Releases](https://github.com/MohamedElashri/shoof/releases) source archive includes the pinned OpenSnitch schemas.
+## Build and test
+
+Use a C++20 compiler, CMake 3.22 or later, Ninja, Qt 6.4 or later with Widgets and D-Bus, SQLite, and the Protobuf and gRPC C++ tools. The source archive includes both pinned OpenSnitch schemas and the [offline map data](../third_party/geography/NOTICE.md). Qt embeds the data at build time. [GitHub Releases](https://github.com/MohamedElashri/shoof/releases) | [Protocol sources and checksums](../third_party/opensnitch/README.md)
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -10,6 +12,13 @@ python3 -B tests/install_shoof_test.py
 python3 -B tests/install_shoof_fedora_test.py
 ```
 
-The [release workflow](../.github/workflows/release.yml) packages Ubuntu 24.04 amd64 and Fedora 44 x86_64. Push a tag such as `v0.1.3` or `v0.1.3-rc.2` to build, test, and stage the packages, matching installers, source, and checksums in a draft GitHub Release.
+For native packages, use the Ubuntu 24.04 or Fedora 44 build environment and the matching CMake options shown in the CI workflow. [Package build workflow](../.github/workflows/release.yml)
 
-Verify the draft assets and smoke-test both installers. To publish a stable release, run the same workflow from the default branch with the tag, successful tag build run ID, SHA256 of the tested `SHA256SUMS`, and release notes.
+## Release
+
+1. Update `SHOOF_PACKAGE_VERSION` in [CMakeLists.txt](../CMakeLists.txt) and `PACKAGE_VERSION` in the [installer template](../packaging/install-shoof). The package version is also shown in **About Shoof**.
+2. Push the release commit and verify the Ubuntu and Fedora CI jobs. Push a version tag such as `v0.1.3` for a stable release or `v0.1.3-rc.2` for a release candidate. The tag workflow builds the DEB, RPM, matching helpers, source archive, and `SHA256SUMS` in a GitHub release draft.
+3. Download all draft assets and run `sha256sum --check --strict SHA256SUMS`. Test the exact DEB on X11 and Wayland, including a direct upgrade from the previous release, headless installation, and removal. Test the RPM helper's install and restore with SELinux enforcing.
+4. To publish a stable release, dispatch the [release workflow](../.github/workflows/release.yml) from the default branch. Pass the stable tag as `tag`, the successful tag build run ID as `build_run`, the SHA-256 of the verified `SHA256SUMS` file as `checksums_sha256`, and the release notes as `notes`.
+
+Check that GitHub marks the release as latest and that its public `SHA256SUMS` matches the verified draft.

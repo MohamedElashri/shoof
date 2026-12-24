@@ -29,9 +29,9 @@ std::optional<qulonglong> parseNumber(const QString& text, qulonglong maximum)
     return value;
 }
 
-QJsonObject predicate(const QString& operand, const QString& value)
+QJsonObject predicate(const QString& operand, const QString& value, bool sensitive = true)
 {
-    return {{"type", "simple"}, {"operand", operand}, {"data", value}, {"sensitive", true}};
+    return {{"type", "simple"}, {"operand", operand}, {"data", value}, {"sensitive", sensitive}};
 }
 
 } // namespace
@@ -49,26 +49,47 @@ RuleDraftResult makeRuleDraft(const RuleDraft& draft)
     if (!uid) {
         return {{}, {}, QStringLiteral("Enter a known numeric user ID.")};
     }
-    if (draft.protocol != "tcp" && draft.protocol != "udp") {
-        return {{}, {}, QStringLiteral("Choose TCP or UDP.")};
+    QJsonArray conditions {
+        predicate("process.path", executable),
+        predicate("user.id", QString::number(*uid)),
+    };
+    if (draft.scope != RuleScope::Application) {
+        if (draft.protocol != "tcp" && draft.protocol != "udp") {
+            return {{}, {}, QStringLiteral("Choose TCP or UDP.")};
+        }
+        conditions.append(predicate("protocol", draft.protocol));
     }
-    const auto address = parseIpLiteral(draft.address);
-    if (!address) {
-        return {{}, {}, QStringLiteral("Enter a numeric IPv4 or IPv6 destination address.")};
+    switch (draft.scope) {
+    case RuleScope::ExactConnection: {
+        const auto address = parseIpLiteral(draft.address);
+        if (!address) {
+            return {{}, {}, QStringLiteral("Enter a numeric IPv4 or IPv6 destination address.")};
+        }
+        conditions.append(predicate("dest.ip", formatIpLiteral(*address)));
+        break;
     }
-    const auto port = parseNumber(draft.port, 65535);
-    if (!port || *port == 0) {
-        return {{}, {}, QStringLiteral("Enter a destination port from 1 to 65535.")};
+    case RuleScope::ReportedHost:
+        if (!validReportedHost(draft.address.toStdString())) {
+            return {{}, {}, QStringLiteral("Enter a hostname without a wildcard, URL, or port.")};
+        }
+        conditions.append(predicate("dest.host", draft.address, false));
+        break;
+    case RuleScope::ProtocolPort:
+    case RuleScope::AnyDestination:
+    case RuleScope::Application:
+        break;
+    default:
+        return {{}, {}, QStringLiteral("Choose a rule scope.")};
+    }
+    if (draft.scope != RuleScope::Application && draft.scope != RuleScope::AnyDestination) {
+        const auto port = parseNumber(draft.port, 65535);
+        if (!port || *port == 0) {
+            return {{}, {}, QStringLiteral("Enter a destination port from 1 to 65535.")};
+        }
+        conditions.append(predicate("dest.port", QString::number(*port)));
     }
 
     const auto name = QStringLiteral("shoof-draft-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-    const QJsonArray conditions {
-        predicate("process.path", executable),
-        predicate("user.id", QString::number(*uid)),
-        predicate("protocol", draft.protocol),
-        predicate("dest.ip", formatIpLiteral(*address)),
-        predicate("dest.port", QString::number(*port)),
-    };
     const QJsonObject match {{"type", "list"}, {"operand", "list"}, {"data", ""}, {"list", conditions}};
     const QJsonObject rule {
         {"name", name},

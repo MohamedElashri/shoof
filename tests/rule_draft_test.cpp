@@ -57,11 +57,49 @@ QString verifyDraft(const RuleDraft& draft, const QString& uid, const QString& a
     return name;
 }
 
+void exerciseScopes(RuleDraft draft)
+{
+    const auto exact = QJsonDocument::fromJson(makeRuleDraft(draft).json).object()
+                           .value("operator").toObject().value("list").toArray();
+    const auto verify = [&](RuleScope scope, const QJsonArray& expected) {
+        draft.scope = scope;
+        const auto result = makeRuleDraft(draft);
+        const auto rule = QJsonDocument::fromJson(result.json).object();
+        const auto match = rule.value("operator").toObject();
+        require(result.error.isEmpty() && rule.value("enabled") == QJsonValue(false) &&
+                    rule.value("action") == "deny" && match.value("type") == "list" &&
+                    match.value("list").toArray() == expected,
+                "The draft included conditions outside its scope or dropped a required condition");
+    };
+    draft.address = "Api.example.org";
+    const QJsonObject host {
+        {"type", "simple"}, {"operand", "dest.host"}, {"data", draft.address}, {"sensitive", false},
+    };
+    verify(RuleScope::ReportedHost, {exact[0], exact[1], exact[2], host, exact[4]});
+    for (const auto* invalid : {"", "192.0.2.9", "example.org:443", "https://example.org", "*.example.org"}) {
+        draft.address = invalid;
+        require(makeRuleDraft(draft).json.isEmpty(), "Invalid hostname accepted");
+    }
+    verify(RuleScope::ProtocolPort, {exact[0], exact[1], exact[2], exact[4]});
+    draft.port.clear();
+    require(makeRuleDraft(draft).json.isEmpty(), "A protocol and port rule accepted a missing port");
+    verify(RuleScope::AnyDestination, {exact[0], exact[1], exact[2]});
+    draft.protocol.clear();
+    require(makeRuleDraft(draft).json.isEmpty(), "A protocol rule accepted a missing protocol");
+    verify(RuleScope::Application, {exact[0], exact[1]});
+    draft.uid.clear();
+    require(makeRuleDraft(draft).json.isEmpty(), "An app rule accepted a missing user ID");
+    draft.uid = "1000";
+    draft.executable.clear();
+    require(makeRuleDraft(draft).json.isEmpty(), "An app rule accepted a missing executable");
+}
+
 void exercise()
 {
     RuleDraft base {"/usr/bin/Example \"Process\"", "001000", "tcp", "192.0.2.9", "00053"};
     const auto first = verifyDraft(base, "1000", "192.0.2.9", "53");
     require(verifyDraft(base, "1000", "192.0.2.9", "53") != first, "Separate drafts reused the same rule name");
+    exerciseScopes(base);
 
     RuleDraft ipv6 = base;
     ipv6.allow = true;

@@ -2,14 +2,15 @@
 #include "appearance.h"
 #include "connection_prompt.h"
 #include "dashboard.h"
+#include "theme_preferences.h"
 #include "local_socket.h"
 #include "legacy_ui_service.h"
 #include "prompt_notification.h"
+#include "rule_confirmation.h"
 #include "ui_service.h"
 
 #include <QApplication>
 #include <QMenu>
-#include <QMessageBox>
 #include <QPointer>
 #include <QSocketNotifier>
 #include <QStandardPaths>
@@ -282,13 +283,52 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
         }
     });
 
+    QObject::connect(&dashboard, &Dashboard::controlRequested, &dashboard,
+                     [&](std::uint64_t id, std::optional<std::uint64_t> ruleId, bool enable) {
+        if (!session || !session->service.requestControl(id, ruleId, enable)) {
+            dashboard.showNotice("Change not sent. Check the connection, selection and pending requests.");
+            return;
+        }
+        dashboard.setControls(session->service.state().controls);
+    });
+
     QMenu trayMenu;
     auto* trayStatus = trayMenu.addAction("Waiting for OpenSnitch");
     trayStatus->setEnabled(false);
-    auto* openDashboard = trayMenu.addAction("Open Shoof", &dashboard, &Dashboard::present);
+    auto* openDashboard = trayMenu.addAction("Open Monitor", &dashboard, [&] {
+        dashboard.openMonitor();
+        dashboard.present();
+    });
     trayMenu.setDefaultAction(openDashboard);
+    trayMenu.addAction("Open Rules", &dashboard, [&] {
+        dashboard.openRules();
+        dashboard.present();
+    });
     auto* openRequest = trayMenu.addAction("Show pending request", &dashboard, openPendingRequest);
-    openRequest->setEnabled(false);
+    openRequest->setVisible(false);
+    auto* recent = trayMenu.addMenu("Recent decisions");
+    const auto menuText = [](QString text) {
+        return text.simplified().replace("&", "&&");
+    };
+    QObject::connect(recent, &QMenu::aboutToShow, &dashboard, [&, recent] {
+        recent->clear();
+        if (const auto rows = history.displayedRows()) {
+            for (const auto& row : *rows) {
+                if (row.action != "allow" && !deniedAction(row.action)) continue;
+                const auto name = QString::fromStdString(row.executable).section('/', -1);
+                const auto target = QString::fromStdString(row.host.empty() ? row.address : row.host);
+                const auto title = QString(row.action == "allow" ? "Allowed  " : "Denied  ") + name + "  /  " + target;
+                recent->addAction(menuText(recent->fontMetrics().elidedText(title, Qt::ElideMiddle, 430)),
+                                  &dashboard, [&, id = row.id] { dashboard.revealEvent(id); });
+                if (recent->actions().size() == 5) break;
+            }
+        }
+        if (recent->isEmpty()) recent->addAction("No recent decisions")->setEnabled(false);
+    });
+    trayMenu.addSeparator();
+    trayMenu.addAction(dashboard.pauseAction());
+    trayMenu.addAction(dashboard.resumeAction());
+    trayMenu.addMenu(dashboard.findChild<ThemePreferences*>());
     trayMenu.addSeparator();
     trayMenu.addAction("About Shoof", &dashboard, &Dashboard::showAbout);
     trayMenu.addAction("Quit Shoof", &app, quit);
@@ -312,7 +352,19 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
     });
     trayCheck.start();
 
-    QPointer<QMessageBox> confirmation;
+    QPointer<QDialog> confirmation;
+    std::vector<uint64_t> queued;
+    uint64_t preferred = 0;
+    QObject::connect(&prompt, &ConnectionPrompt::pendingRequested, &prompt, [&] {
+        if (!session || confirmation || !displayed) return;
+        prompt.showPendingRequests(session->service.state().prompts, displayed->id);
+    });
+    QObject::connect(&prompt, &ConnectionPrompt::pendingSelected, &prompt, [&](uint64_t id) {
+        if (displayed && displayed->id != id && !confirmation) {
+            preferred = id;
+            prompt.hide();
+        }
+    });
     QObject::connect(&prompt, &ConnectionPrompt::activityRequested, &prompt, [&] {
         if (displayed && !confirmation) {
             notification.clear();
@@ -329,8 +381,8 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
     updates.setInterval(50);
 
     const auto submit = [&](uint64_t id, Decision decision, Duration selected, RuleScope matchScope) {
-        if (session && displayed && displayed->id == id && !session->disconnected()) {
-            session->service.decide(id, decision, selected, matchScope);
+        if (session && displayed && displayed->id == id && !session->disconnected() &&
+            session->service.decide(id, decision, selected, matchScope)) {
             notification.clear();
             prompt.dismiss();
         }
@@ -348,18 +400,11 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
         }
         const auto action = decision == Decision::Allow ? "allow" : "deny";
         const auto lifetime = selected == Duration::Permanent ? "permanent" : "broader";
-        auto* box = new QMessageBox(QMessageBox::Question,
-                                    QString("Create %1 %2 rule").arg(lifetime, action), {},
-                                    QMessageBox::Save | QMessageBox::Cancel, &prompt);
-        box->setTextFormat(Qt::PlainText);
-        box->setText(prompt.confirmationText(*displayed));
-        box->setDefaultButton(QMessageBox::Cancel);
-        box->setAttribute(Qt::WA_DeleteOnClose);
+        auto* box = ruleConfirmation(&prompt, QString("Create %1 %2 rule").arg(lifetime, action),
+                                     prompt.confirmationText(*displayed), "Save");
         confirmation = box;
-        QObject::connect(box, &QMessageBox::finished, &prompt, [&, id, decision, selected, matchScope](int result) {
-            if (result == QMessageBox::Save) {
-                submit(id, decision, selected, matchScope);
-            }
+        QObject::connect(box, &QDialog::accepted, &prompt, [&, id, decision, selected, matchScope] {
+            submit(id, decision, selected, matchScope);
         });
         box->open();
     };
@@ -415,9 +460,17 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
             dashboard.showNotice(notice);
         }
         QString status;
+        dashboard.setControls(state.controls);
         if (state.ready) {
-            status = QString("OpenSnitch %1 connected | Firewall %2 at connection")
-                         .arg(displayVersion(session->version()), state.firewallRunning ? "active" : "inactive");
+            status = QString("OpenSnitch %1 connected | ").arg(displayVersion(session->version()));
+            switch (state.controls.interception) {
+            case Interception::Paused: status += "Application filtering paused"; break;
+            case Interception::Resumed: status += "Application filtering resumed"; break;
+            case Interception::Unknown: status += "Application filtering status unknown"; break;
+            case Interception::Unavailable:
+                status += state.firewallRunning ? "Firewall active at connection" : "Firewall inactive at connection";
+                break;
+            }
             if (state.rulesTruncated) {
                 status += " | Rule list limited to 1000";
             }
@@ -438,7 +491,35 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
             tray.setToolTip(QString("Shoof\n%1").arg(status));
         }
 
-        const auto next = state.ready ? state.prompt : std::nullopt;
+        std::vector<uint64_t> ids;
+        for (const auto& request : state.prompts) ids.push_back(request.id);
+        if (queued != ids) {
+            // Escape and Activity hide only the current request. Never interrupt
+            // a visible decision, confirmation or explicit queue switch.
+            if (displayed && prompt.isHidden() && !confirmation && !preferred &&
+                std::ranges::find(ids, displayed->id) != ids.end()) {
+                for (const auto id : ids) {
+                    if (std::ranges::find(queued, id) == queued.end()) {
+                        preferred = id;
+                        break;
+                    }
+                }
+            }
+            queued = std::move(ids);
+            const auto count = static_cast<int>(queued.size());
+            dashboard.setPendingCount(count);
+            prompt.setPendingCount(count);
+            openRequest->setVisible(count > 0);
+            openRequest->setText(count == 1 ? "Show pending request" : QString("Show pending requests (%1)").arg(count));
+        }
+        auto next = state.ready ? state.prompt : std::nullopt;
+        if (next && (preferred || displayed)) {
+            const auto id = preferred ? preferred : displayed->id;
+            const auto choice = std::ranges::find(state.prompts, id, &Prompt::id);
+            if (choice != state.prompts.end()) next = *choice;
+            else if (preferred && displayed && next->id == displayed->id) showPrompt();
+        }
+        preferred = 0;
         if (next.has_value() != displayed.has_value() || (next && next->id != displayed->id)) {
             notification.clear();
             if (confirmation) {
@@ -446,7 +527,9 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
             }
             displayed = next;
             if (displayed) {
-                prompt.setRequest(*displayed);
+                static const std::vector<ActivityRow> empty;
+                const auto rows = history.displayedRows();
+                prompt.setRequest(*displayed, rows ? *rows : empty);
                 showPrompt();
                 if (wayland) {
                     QTimer::singleShot(300, &prompt, [&, id = displayed->id] {
@@ -463,15 +546,16 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
             } else {
                 prompt.dismiss();
             }
-            dashboard.setPromptAvailable(displayed.has_value());
-            openRequest->setEnabled(displayed.has_value());
             tray.setIcon(displayed ? pendingIcon : idleIcon);
         }
         if (displayed) {
             prompt.updateDeadline(*displayed);
         }
 
-        showRows(shownActivity, history.displayedRows(), [&](const auto& rows) { dashboard.setActivity(rows); });
+        showRows(shownActivity, history.displayedRows(), [&](const auto& rows) {
+            dashboard.setActivity(rows);
+            if (displayed) prompt.updateAddressNotice(*displayed, rows);
+        });
         showRows(shownAlerts, state.alerts, [&](const auto& rows) { dashboard.setAlerts(rows); });
         showRows(shownRules, state.rules, [&](const auto& rows) {
             dashboard.setRules(rows, state.rules && state.rulesTruncated);
@@ -536,7 +620,6 @@ int main(int argc, char** argv)
         QApplication app(argc, argv);
         app.setApplicationVersion(SHOOF_VERSION);
         app.setDesktopFileName("shoof");
-        applyAppearance(app);
         app.setWindowIcon(shoofIcon());
         QSocketNotifier terminate(shutdown.get(), QSocketNotifier::Read);
         QObject::connect(&terminate, &QSocketNotifier::activated, &app, [&] { app.exit(EXIT_SUCCESS); });

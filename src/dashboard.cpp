@@ -1,8 +1,16 @@
 #include "dashboard.h"
+#include "appearance.h"
+#include <QShortcut>
+#include <QTabBar>
+#include "activity_trend.h"
+#include "network_monitor.h"
 #include "activity_export_file.h"
 #include "activity_note.h"
 #include "blocklist_draft.h"
+#include "rule_confirmation.h"
 #include "rule_draft.h"
+#include "theme_preferences.h"
+#include "verdict_delegate.h"
 
 #include <QAction>
 #include <QApplication>
@@ -15,6 +23,8 @@
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QFileDialog>
+#include <QFileIconProvider>
+#include <QFileSystemModel>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -32,8 +42,10 @@
 #include <QPainter>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QScrollBar>
 #include <QSignalBlocker>
+#include <QSortFilterProxyModel>
 #include <QSplitter>
 #include <QStatusBar>
 #include <QStringList>
@@ -64,10 +76,16 @@ constexpr int destinationIndexRole = Qt::UserRole;
 constexpr int sortValueRole = Qt::UserRole;
 constexpr int ruleUsesListRole = Qt::UserRole + 1;
 constexpr int ruleDetailsRole = Qt::UserRole + 2;
+constexpr int ruleEnabledRole = Qt::UserRole + 3;
+constexpr int ruleMatchRole = Qt::UserRole + 4;
+constexpr int ruleDurationRole = Qt::UserRole + 5;
+constexpr int ruleCategoryRole = Qt::UserRole + 6;
+constexpr int ruleStateRole = Qt::UserRole + 7;
+
+constexpr std::array ruleCategories {"All rules", "Enabled", "Disabled", "Temporary", "Permanent", "Allow", "Deny"};
 constexpr std::size_t listSourceLimit = 250;
 
 enum class ActionFilter { All, Allowed, Denied, Other };
-using ActivityInterval = std::pair<std::int64_t, std::int64_t>;
 
 bool matchesReportedAction(ActionFilter filter, const std::string& action)
 {
@@ -77,9 +95,9 @@ bool matchesReportedAction(ActionFilter filter, const std::string& action)
     case ActionFilter::Allowed:
         return action == "allow";
     case ActionFilter::Denied:
-        return action == "deny";
+        return deniedAction(action);
     case ActionFilter::Other:
-        return action != "allow" && action != "deny";
+        return action != "allow" && !deniedAction(action);
     }
     return false;
 }
@@ -190,13 +208,6 @@ QString destination(const ActivityRow& row)
     return host.isEmpty() ? address : host;
 }
 
-QString observedAt(std::int64_t unixNano)
-{
-    return unixNano > 0
-        ? QDateTime::fromMSecsSinceEpoch(unixNano / 1'000'000).toString("yyyy-MM-dd HH:mm:ss")
-        : QString();
-}
-
 QString intervalTimestamp(std::int64_t unixNano)
 {
     constexpr auto nanosPerSecond = 1'000'000'000;
@@ -225,6 +236,35 @@ QJsonObject activityExportRow(const ActivityRow& row)
     };
 }
 
+// The Qt widget picker uses JIT regexes both for wildcard matching and for
+// MIME type detection. A JSON-only export needs just a literal suffix check.
+class JsonFileFilter final : public QSortFilterProxyModel {
+public:
+    using QSortFilterProxyModel::QSortFilterProxyModel;
+
+    // Keep the filesystem model's directory ordering and numeric size sorting.
+    void sort(int column, Qt::SortOrder order) override { sourceModel()->sort(column, order); }
+
+private:
+    bool filterAcceptsRow(int row, const QModelIndex& parent) const override
+    {
+        const auto* files = static_cast<QFileSystemModel*>(sourceModel());
+        const auto entry = files->index(row, 0, parent);
+        return files->isDir(entry) || files->fileName(entry).endsWith(".json", Qt::CaseInsensitive);
+    }
+};
+
+class JsonFileIcons final : public QObject, public QFileIconProvider {
+public:
+    using QObject::QObject;
+
+    QString type(const QFileInfo& file) const override
+    {
+        if (file.isDir()) return QFileIconProvider::type(file);
+        return file.fileName().endsWith(".json", Qt::CaseInsensitive) ? "JSON file" : "File";
+    }
+};
+
 QFileDialog* jsonExportDialog(QWidget* parent, const QString& title, const QString& fileName)
 {
     auto* dialog = new QFileDialog(parent, title, QDir::homePath(), "JSON files (*.json)");
@@ -233,170 +273,58 @@ QFileDialog* jsonExportDialog(QWidget* parent, const QString& title, const QStri
     dialog->setOption(QFileDialog::DontConfirmOverwrite);
     dialog->setOption(QFileDialog::DontResolveSymlinks);
     dialog->setDefaultSuffix("json");
+    if (auto* files = dialog->findChild<QFileSystemModel*>()) {
+        files->setIconProvider(new JsonFileIcons(files));
+        files->setNameFilters({});
+        dialog->setProxyModel(new JsonFileFilter(dialog));
+        QObject::connect(dialog, &QFileDialog::filterSelected, files, [files] { files->setNameFilters({}); });
+    }
     dialog->selectFile(fileName);
     return dialog;
 }
 
 } // namespace
 
-class ActivityTrend final : public QWidget {
+// Rule names and DNS labels can be wider than the inspector even with word wrap.
+class Dashboard::RuleLabel final : public QLabel {
 public:
-    ActivityTrend(QWidget* parent, std::function<void(std::optional<ActivityInterval>)> finishSelection)
-        : QWidget(parent), finishSelection_(std::move(finishSelection))
+    explicit RuleLabel(QWidget* parent) : QLabel(parent)
     {
-        setObjectName("activityTrend");
-        setAccessibleName("Shown observations by time");
-        setToolTip("Drag across the chart to select a time interval.");
-        setFixedHeight(2 * fontMetrics().height() + 40);
-        hide();
+        setTextFormat(Qt::PlainText);
+        setTextInteractionFlags(Qt::TextSelectableByMouse);
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     }
 
-    void setObservations(const std::vector<std::int64_t>& timestamps, bool limitTime,
-                         std::int64_t earliest, std::int64_t latest)
+    void setFullText(const QString& text)
     {
-        // Keep the displayed observations and time scale stable while a selection is in progress.
-        if (drag_) {
-            return;
-        }
-        setVisible(!timestamps.empty());
-        if (timestamps.empty()) {
-            setAccessibleDescription({});
-            axisBounds_ = {};
-            return;
-        }
-        if (!limitTime) {
-            const auto [first, last] = std::ranges::minmax(timestamps);
-            earliest = first;
-            latest = last;
-        }
-        axisBounds_ = {earliest, latest};
-        setCursor(earliest < latest ? Qt::CrossCursor : Qt::ArrowCursor);
-        start_ = observedAt(earliest);
-        end_ = observedAt(latest);
-        bins_.fill(0);
-        const auto span = latest - earliest;
-        const auto bucketWidth = span / binCount + 1;
-        for (const auto time : timestamps) {
-            ++bins_[std::min<std::int64_t>((time - earliest) / bucketWidth, binCount - 1)];
-        }
-        peak_ = std::ranges::max(bins_);
-        setAccessibleDescription(QString("Showing %1 %2 with reported timestamps from %3 to %4. Peak %5 per interval.")
-                                     .arg(timestamps.size())
-                                     .arg(timestamps.size() == 1 ? "observation" : "observations", start_, end_)
-                                     .arg(peak_));
-        update();
+        setAccessibleName(text);
+        fitText();
     }
 
 protected:
-    void mousePressEvent(QMouseEvent* event) override
+    void resizeEvent(QResizeEvent* event) override
     {
-        if (event->button() != Qt::LeftButton || axisBounds_.first >= axisBounds_.second || width() < 2) {
-            return QWidget::mousePressEvent(event);
-        }
-        const int right = width() - 1;
-        const int x = std::clamp(event->position().toPoint().x(), 0, right);
-        drag_ = Drag {x, x, right};
-        event->accept();
+        QLabel::resizeEvent(event);
+        fitText();
     }
 
-    void mouseMoveEvent(QMouseEvent* event) override
+    void changeEvent(QEvent* event) override
     {
-        if (!drag_) {
-            return QWidget::mouseMoveEvent(event);
-        }
-        drag_->current = std::clamp(event->position().toPoint().x(), 0, drag_->right);
-        update();
-    }
-
-    void mouseReleaseEvent(QMouseEvent* event) override
-    {
-        if (event->button() != Qt::LeftButton || !drag_) {
-            return QWidget::mouseReleaseEvent(event);
-        }
-        const auto drag = *drag_;
-        const int released = std::clamp(event->position().toPoint().x(), 0, drag.right);
-        const auto [left, right] = std::minmax(drag.start, released);
-        std::optional<ActivityInterval> selection;
-        if (right - left >= QApplication::startDragDistance()) {
-            const auto span = axisBounds_.second - axisBounds_.first;
-            const auto timestamp = [&](int x) {
-                return axisBounds_.first + span / drag.right * x + (span % drag.right) * x / drag.right;
-            };
-            const auto first = timestamp(left);
-            const auto last = timestamp(right);
-            if (first < last) {
-                selection = ActivityInterval {first, last};
-            }
-        }
-        drag_.reset();
-        update();
-        finishSelection_(selection);
-        event->accept();
-    }
-
-    bool event(QEvent* event) override
-    {
-        if (event->type() == QEvent::UngrabMouse && drag_) {
-            drag_.reset();
-            update();
-            finishSelection_(std::nullopt);
-        }
-        return QWidget::event(event);
-    }
-
-    void paintEvent(QPaintEvent*) override
-    {
-        QPainter painter(this);
-        const int lineHeight = fontMetrics().height();
-        const QRect heading(0, 0, width(), lineHeight);
-        painter.setPen(palette().color(QPalette::WindowText));
-        painter.drawText(heading, Qt::AlignLeft, accessibleName());
-        painter.drawText(heading, Qt::AlignRight, QString("Peak %1 per interval").arg(peak_));
-
-        const int baseline = height() - lineHeight - 3;
-        const int barAreaHeight = baseline - lineHeight - 3;
-        painter.setPen(palette().color(QPalette::Mid));
-        painter.drawLine(0, baseline, width(), baseline);
-        const auto fill = palette().color(QPalette::Highlight);
-        for (int index = 0; index < binCount; ++index) {
-            if (bins_[index] == 0) {
-                continue;
-            }
-            const int left = width() * index / binCount;
-            const int right = width() * (index + 1) / binCount;
-            const int barHeight = std::max(1, barAreaHeight * bins_[index] / peak_);
-            painter.fillRect(left, baseline - barHeight, std::max(1, right - left - 2), barHeight, fill);
-        }
-        if (drag_) {
-            const auto [left, right] = std::minmax(drag_->start, drag_->current);
-            auto selection = fill;
-            selection.setAlpha(70);
-            painter.fillRect(left, lineHeight, right - left + 1, baseline - lineHeight, selection);
-        }
-
-        const QRect labels(0, height() - lineHeight, width(), lineHeight);
-        painter.setPen(palette().color(QPalette::WindowText));
-        painter.drawText(labels, Qt::AlignLeft, start_);
-        if (end_ != start_) {
-            painter.drawText(labels, Qt::AlignRight, end_);
-        }
+        QLabel::changeEvent(event);
+        if (event->type() == QEvent::FontChange || event->type() == QEvent::StyleChange) fitText();
     }
 
 private:
-    struct Drag {
-        int start;
-        int current;
-        int right;
-    };
-
-    static constexpr int binCount = 16;
-    std::array<int, binCount> bins_ {};
-    int peak_ = 0;
-    QString start_;
-    QString end_;
-    std::function<void(std::optional<ActivityInterval>)> finishSelection_;
-    ActivityInterval axisBounds_ {};
-    std::optional<Drag> drag_;
+    void fitText()
+    {
+        const auto full = accessibleName();
+        auto lines = full.split('\n');
+        for (auto& line : lines) {
+            line = fontMetrics().elidedText(line, Qt::ElideMiddle, contentsRect().width() - 2);
+        }
+        setText(lines.join('\n'));
+        setToolTip(text() == full ? QString() : Qt::convertFromPlainText(full));
+    }
 };
 
 Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> quit,
@@ -412,6 +340,16 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     keepActivity_->setCheckable(true);
     keepActivity_->setEnabled(false);
     file->addAction("&Quit", QKeySequence::Quit, this, std::move(quit));
+    auto* filtering = menuBar()->addMenu("F&iltering");
+    pauseFiltering_ = filtering->addAction("&Pause application filtering...", this, [this] { confirmControl(false); });
+    resumeFiltering_ = filtering->addAction("&Resume application filtering...", this, [this] { confirmControl(true); });
+    pauseFiltering_->setObjectName("pauseFiltering");
+    resumeFiltering_->setObjectName("resumeFiltering");
+    pauseFiltering_->setEnabled(false);
+    resumeFiltering_->setEnabled(false);
+    auto* preferences = new ThemePreferences(menuBar());
+    menuBar()->addMenu(preferences);
+    connect(preferences, &ThemePreferences::appearanceChanged, this, &Dashboard::refreshActivity);
     auto* help = menuBar()->addMenu("&Help");
     auto* about = help->addAction("&About Shoof", this, &Dashboard::showAbout);
     about->setObjectName("aboutShoof");
@@ -444,26 +382,56 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     auto* statusBarPanel = new QWidget(contents);
     statusBarPanel->setObjectName("daemonStatusBar");
     auto* top = new QHBoxLayout(statusBarPanel);
-    top->setContentsMargins(15, 11, 12, 11);
-    auto* statusText = new QVBoxLayout;
-    statusText->setSpacing(2);
-    auto* title = new QLabel("Network monitor", statusBarPanel);
+    top->setContentsMargins(12, 8, 12, 8);
+    auto* logo = new QLabel(statusBarPanel);
+    logo->setPixmap(shoofIcon().pixmap(32, 32));
+    top->addWidget(logo);
+    auto* title = new QLabel("Shoof", statusBarPanel);
     title->setObjectName("dashboardTitle");
+    top->addWidget(title);
+    top->addSpacing(10);
+    auto* monitor = new QPushButton("Monitor", statusBarPanel);
+    monitor->setObjectName("openMonitor");
+    monitor->setShortcut(QKeySequence("Ctrl+1"));
+    monitor->setToolTip("Network monitor (Ctrl+1)");
+    auto* rulesButton = new QPushButton("Rules", statusBarPanel);
+    rulesButton->setObjectName("openRules");
+    rulesButton->setShortcut(QKeySequence("Ctrl+2"));
+    rulesButton->setToolTip("Rules (Ctrl+2)");
+    auto* views = new QPushButton("Views", statusBarPanel);
+    views->setObjectName("moreViews");
+    auto* menu = new QMenu(views);
+    views->setMenu(menu);
+    for (auto* button : {monitor, rulesButton, views}) {
+        button->setProperty("nav", true);
+        button->setCheckable(true);
+        button->setAutoExclusive(true);
+        top->addWidget(button);
+    }
     status_ = new QLabel("Waiting for OpenSnitch", statusBarPanel);
     status_->setTextFormat(Qt::PlainText);
     status_->setWordWrap(true);
     status_->setProperty("muted", true);
-    statusText->addWidget(title);
-    statusText->addWidget(status_);
-    showPrompt_ = new QPushButton("Show pending re&quest", statusBarPanel);
-    showPrompt_->setEnabled(false);
+    status_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    top->addWidget(status_, 1);
+    showPrompt_ = new QPushButton(statusBarPanel);
+    showPrompt_->setObjectName("showPending");
+    showPrompt_->hide();
     connect(showPrompt_, &QPushButton::clicked, this, std::move(showPrompt));
-    top->addLayout(statusText, 1);
     top->addWidget(showPrompt_);
     layout->addWidget(statusBarPanel);
 
     tabs_ = new QTabWidget(contents);
     layout->addWidget(tabs_, 1);
+    // Hidden pages contribute to the tab widget's minimum size. Let the wide
+    // event log and tall daemon report scroll instead of resizing every view.
+    const auto scrollable = [this](QWidget* page) {
+        auto* area = new QScrollArea(tabs_);
+        area->setFrameShape(QFrame::NoFrame);
+        area->setWidgetResizable(true);
+        area->setWidget(page);
+        return area;
+    };
 
     activityPage_ = new QWidget(tabs_);
     auto* activityLayout = new QVBoxLayout(activityPage_);
@@ -545,6 +513,7 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     hostFilter_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     hostFilter_->setMinimumContentsLength(12);
     hostFilter_->addItem("All hosts");
+    hostFilter_->view()->installEventFilter(this);
     hostFilter_->setEnabled(false);
     hostLabel->setBuddy(hostFilter_);
     searchFilters->addWidget(hostLabel);
@@ -636,6 +605,7 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     exportActivity_->setEnabled(false);
     activityActions->addWidget(exportActivity_);
     activityLayout->addLayout(activityActions);
+    activityPage_ = scrollable(activityPage_);
     tabs_->addTab(activityPage_, "&Activity");
 
     auto* applicationsPage = new QWidget(tabs_);
@@ -688,13 +658,33 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     tabs_->addTab(destinationsPage, "Des&tinations");
 
     rulesPage_ = new QWidget(tabs_);
-    auto* rulesLayout = new QVBoxLayout(rulesPage_);
-    auto* ruleNote = new QLabel(
-        "OpenSnitch reports its rules at connection. New rules may await daemon readback.",
-        rulesPage_);
-    ruleNote->setTextFormat(Qt::PlainText);
-    ruleNote->setWordWrap(true);
-    rulesLayout->addWidget(ruleNote);
+    auto* rulesPageLayout = new QHBoxLayout(rulesPage_);
+    auto* sidebar = new QVBoxLayout;
+    ruleCategories_ = new QTreeWidget(rulesPage_);
+    ruleCategories_->setObjectName("ruleCategories");
+    ruleCategories_->setAccessibleName("Rule categories");
+    ruleCategories_->setColumnCount(2);
+    ruleCategories_->setHeaderHidden(true);
+    ruleCategories_->setRootIsDecorated(false);
+    ruleCategories_->setUniformRowHeights(true);
+    ruleCategories_->header()->setStretchLastSection(false);
+    ruleCategories_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+    ruleCategories_->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    const auto metrics = ruleCategories_->fontMetrics();
+    ruleCategories_->setFixedWidth(metrics.horizontalAdvance("Permanent   1000") + 34);
+    for (const auto* label : ruleCategories) {
+        auto* entry = new QTreeWidgetItem(ruleCategories_, {label, "0"});
+        entry->setTextAlignment(1, Qt::AlignRight | Qt::AlignVCenter);
+        entry->setSizeHint(0, QSize(0, metrics.height() + 16));
+    }
+    ruleCategories_->setCurrentItem(ruleCategories_->topLevelItem(0));
+    sidebar->addWidget(ruleCategories_, 1);
+    ruleListsOnly_ = new QCheckBox("Blocklists only", rulesPage_);
+    ruleListsOnly_->setToolTip("Show only rules that use lists in the selected category.");
+    sidebar->addWidget(ruleListsOnly_);
+    rulesPageLayout->addLayout(sidebar);
+    auto* rulesLayout = new QVBoxLayout;
+    rulesPageLayout->addLayout(rulesLayout, 1);
     listSourceScopeBar_ = new QWidget(rulesPage_);
     auto* listScopeLayout = new QHBoxLayout(listSourceScopeBar_);
     listScopeLayout->setContentsMargins(0, 0, 0, 0);
@@ -707,14 +697,21 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     rulesLayout->addWidget(listSourceScopeBar_);
     listSourceScopeBar_->hide();
     auto* ruleFilters = new QHBoxLayout;
-    auto* ruleSearchForm = new QFormLayout;
     ruleSearch_ = new QLineEdit(rulesPage_);
     ruleSearch_->setObjectName("ruleSearch");
+    ruleSearch_->setAccessibleName("Search rules");
+    ruleSearch_->setPlaceholderText("Search by app, destination, protocol or rule name");
     ruleSearch_->setClearButtonEnabled(true);
-    ruleSearchForm->addRow("&Search rules", ruleSearch_);
-    ruleFilters->addLayout(ruleSearchForm, 1);
-    ruleListsOnly_ = new QCheckBox("Rules that use lists", rulesPage_);
-    ruleFilters->addWidget(ruleListsOnly_);
+    ruleFilters->addWidget(ruleSearch_, 1);
+    toggleRule_ = new QPushButton("Toggle rule...", rulesPage_);
+    toggleRule_->setObjectName("toggleRule");
+    toggleRule_->setEnabled(false);
+    connect(toggleRule_, &QPushButton::clicked, this, [this] {
+        const auto* name = rules_->item(rules_->currentRow(), 0);
+        if (name && name->isSelected() && name->data(ruleEnabledRole).isValid()) {
+            confirmControl(!name->data(ruleEnabledRole).toBool(), name->data(Qt::UserRole).toULongLong());
+        }
+    });
     auto* draftRuleButton = new QPushButton("Draft rule...", rulesPage_);
     draftRuleButton->setObjectName("draftRule");
     ruleFilters->addWidget(draftRuleButton);
@@ -725,19 +722,65 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     auto* ruleInventory = new QWidget(rulePanels);
     auto* ruleInventoryLayout = new QVBoxLayout(ruleInventory);
     ruleInventoryLayout->setContentsMargins(0, 0, 0, 0);
-    rules_ = makeTable("Daemon rules", {"Name", "Action", "Duration", "Match", "State"}, ruleInventory);
-    rules_->setColumnWidth(0, 190);
-    rules_->setColumnWidth(3, 330);
+    rules_ = makeTable("Daemon rules", {"Name", "Verdict", "Duration", "Matches", "State"}, ruleInventory);
+    rules_->setWordWrap(false);
+    rules_->setItemDelegateForColumn(1, new VerdictDelegate(rules_));
+    rules_->horizontalHeader()->setStretchLastSection(false);
+    rules_->horizontalHeader()->moveSection(3, 0);
+    rules_->horizontalHeader()->moveSection(1, 4);
+    rules_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
+    rules_->setColumnWidth(0, 130);
+    rules_->setColumnWidth(1, metrics.horizontalAdvance("Verdict") + 32);
+    rules_->setColumnWidth(2, metrics.horizontalAdvance("Until restart") + 26);
+    rules_->setColumnWidth(4, metrics.horizontalAdvance("Disabled") + 26);
+    rules_->verticalHeader()->setDefaultSectionSize(metrics.height() + 20);
     ruleInventoryLayout->addWidget(rules_, 1);
     ruleResults_ = new QLabel("Showing 0 of 0 rules", ruleInventory);
     ruleResults_->setObjectName("ruleResults");
     ruleResults_->setTextFormat(Qt::PlainText);
-    ruleInventoryLayout->addWidget(ruleResults_);
+    auto* inventoryFooter = new QHBoxLayout;
+    inventoryFooter->addWidget(ruleResults_);
+    auto* sourceNote = new QLabel("Inventory reported at connection", ruleInventory);
+    sourceNote->setProperty("muted", true);
+    inventoryFooter->addWidget(sourceNote, 1, Qt::AlignRight);
+    ruleInventoryLayout->addLayout(inventoryFooter);
 
-    ruleDetails_ = new QPlainTextEdit(rulePanels);
+    auto* inspector = new QWidget(rulePanels);
+    inspector->setObjectName("ruleInspector");
+    auto* inspectorLayout = new QVBoxLayout(inspector);
+    inspectorLayout->setContentsMargins(0, 0, 0, 0);
+    auto* inspectorHeading = new QHBoxLayout;
+    ruleTitle_ = new RuleLabel(inspector);
+    ruleTitle_->setObjectName("ruleTitle");
+    ruleTitle_->setFullText("Rule details");
+    auto titleFont = ruleTitle_->font();
+    titleFont.setBold(true);
+    ruleTitle_->setFont(titleFont);
+    inspectorHeading->addWidget(ruleTitle_, 1);
+    ruleActivity_ = new QPushButton("Show activity", inspector);
+    ruleActivity_->setObjectName("ruleActivity");
+    ruleActivity_->setEnabled(false);
+    connect(ruleActivity_, &QPushButton::clicked, this, [this] {
+        for (const auto& [name, row] : ruleRowsByName_) {
+            if (row >= 0 && row == rules_->currentRow()) {
+                openMonitor();
+                monitor_->filterRule(QString::fromStdString(name));
+                return;
+            }
+        }
+    });
+    inspectorHeading->addWidget(ruleActivity_);
+    inspectorHeading->addWidget(toggleRule_);
+    inspectorLayout->addLayout(inspectorHeading);
+    ruleSummary_ = new RuleLabel(inspector);
+    ruleSummary_->setObjectName("ruleSummary");
+    ruleSummary_->hide();
+    inspectorLayout->addWidget(ruleSummary_);
+    ruleDetails_ = new QPlainTextEdit(inspector);
     ruleDetails_->setAccessibleName("Selected rule details");
     ruleDetails_->setReadOnly(true);
     ruleDetails_->setPlaceholderText("Select a rule to inspect its reported conditions.");
+    inspectorLayout->addWidget(ruleDetails_, 1);
     rulePanels->setChildrenCollapsible(false);
     rulePanels->setSizes({265, 190});
     rulesLayout->addWidget(rulePanels, 1);
@@ -834,7 +877,7 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     counterLayout->addLayout(counterForm);
     settingsLayout->addWidget(counterBox);
     settingsLayout->addStretch();
-    tabs_->addTab(settingsPage, "Dae&mon");
+    tabs_->addTab(scrollable(settingsPage), "Dae&mon");
     setDaemonSettings(nullptr);
     setDaemonCounters(std::nullopt, {});
 
@@ -873,6 +916,59 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
     systemFirewallRules_->setColumnWidth(1, 150);
     systemFirewallLayout->addWidget(systemFirewallRules_, 1);
     tabs_->addTab(systemFirewallPage, "S&ystem firewall");
+    tabs_->tabBar()->hide();
+    for (int i = 0; i < tabs_->count(); ++i) {
+        if (tabs_->widget(i) == rulesPage_) continue;
+        const auto label = tabs_->widget(i) == activityPage_ ? "Event log" : tabs_->tabText(i);
+        menu->addAction(label, this, [this, i] { tabs_->setCurrentIndex(i); });
+    }
+    monitor_ = new NetworkMonitor(activityRows_, tabs_);
+    tabs_->addTab(monitor_, "Monitor");
+    connect(monitor, &QPushButton::clicked, this, &Dashboard::openMonitor);
+    connect(rulesButton, &QPushButton::clicked, this, &Dashboard::openRules);
+    connect(tabs_, &QTabWidget::currentChanged, this, [=, this](int index) {
+        auto* page = tabs_->widget(index);
+        auto* current = page == monitor_ ? monitor : page == rulesPage_ ? rulesButton : views;
+        current->setChecked(true);
+        views->setText(current != views ? "Views" : page == activityPage_ ? "Event log" : tabs_->tabText(index));
+    });
+    connect(new QShortcut(QKeySequence::Find, this), &QShortcut::activated, this, [this] {
+        if (tabs_->currentWidget() == monitor_) {
+            monitor_->focusSearch();
+        } else if (tabs_->currentWidget() == rulesPage_) {
+            ruleSearch_->setFocus();
+            ruleSearch_->selectAll();
+        } else if (tabs_->currentWidget() == activityPage_) {
+            executableFilter_->setFocus();
+            executableFilter_->selectAll();
+        } else if (auto* search = tabs_->currentWidget()->findChild<QLineEdit*>()) {
+            search->setFocus();
+        }
+    });
+    connect(monitor_, &NetworkMonitor::eventsRequested, this, [this](std::uint64_t id) {
+        if (id && std::ranges::find(activityRows_, id, &ActivityRow::id) == activityRows_.end()) {
+            showNotice("This event is no longer in recent activity.");
+            return;
+        }
+        clearApplicationScope();
+        clearDestinationScope();
+        showScopedActivity();
+        for (std::size_t i = 0; id && i < visibleActivityRows_.size(); ++i) {
+            if (activityRows_[visibleActivityRows_[i]].id == id) {
+                activity_->setCurrentCell(static_cast<int>(i), 0);
+                break;
+            }
+        }
+    });
+    connect(monitor_, &NetworkMonitor::draftRequested, this, [this](std::uint64_t id) {
+        auto row = std::ranges::find(activityRows_, id, &ActivityRow::id);
+        if (row != activityRows_.end()) draftRule(&*row);
+    });
+    connect(monitor_, &NetworkMonitor::ruleRequested, this, [this](std::uint64_t id) {
+        auto row = std::ranges::find(activityRows_, id, &ActivityRow::id);
+        if (row != activityRows_.end()) showRule(currentRuleRow(*row));
+    });
+    openMonitor();
     connect(systemFirewallSearch_, &QLineEdit::textChanged, this, &Dashboard::refreshSystemFirewallFilter);
     connect(systemFirewallChains_, &QTableWidget::itemSelectionChanged, this, &Dashboard::refreshSystemFirewallRules);
 
@@ -914,7 +1010,15 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
         refreshActivity();
     });
     connect(hostFilter_, &QComboBox::currentIndexChanged, this, &Dashboard::refreshActivity);
-    connect(activityTimeRefresh_, &QTimer::timeout, this, &Dashboard::refreshActivity);
+    connect(activityTimeRefresh_, &QTimer::timeout, this, [this] {
+        const auto now = QDateTime::currentMSecsSinceEpoch() * 1'000'000LL;
+        if (timeFilter_->currentData().toInt() || std::ranges::any_of(visibleActivityRows_, [&](auto i) {
+                const auto time = activityRows_[i].unixNano;
+                return (time <= activityLatest_) != (time <= now);
+            })) {
+            refreshActivity();
+        }
+    });
     connect(activityGroups_, &QTreeWidget::currentItemChanged, this, &Dashboard::selectActivityGroup);
     connect(activity_, &QTableWidget::itemSelectionChanged, this, &Dashboard::refreshActivitySelection);
     connect(showActivityDetails, &QPushButton::toggled, this, [this](bool show) {
@@ -949,6 +1053,15 @@ Dashboard::Dashboard(std::function<void()> showPrompt, std::function<void()> qui
         box->open();
     });
     connect(ruleSearch_, &QLineEdit::textChanged, this, &Dashboard::refreshRuleFilter);
+    connect(ruleCategories_, &QTreeWidget::currentItemChanged, this, &Dashboard::refreshRuleFilter);
+    // Clicking empty space or Ctrl-clicking must not hide an active filter.
+    for (auto* filters : {ruleCategories_, activityGroups_}) {
+        connect(filters, &QTreeWidget::itemSelectionChanged, this, [filters] {
+            if (auto* active = filters->currentItem(); active && filters->selectedItems().isEmpty()) {
+                active->setSelected(true);
+            }
+        });
+    }
     connect(ruleListsOnly_, &QCheckBox::toggled, this, &Dashboard::refreshRuleFilter);
     connect(rules_, &QTableWidget::itemSelectionChanged, this, &Dashboard::refreshRuleDetails);
     connect(clearListScope, &QPushButton::clicked, this, [this] {
@@ -976,14 +1089,38 @@ void Dashboard::setStatus(const QString& status)
     }
 }
 
-void Dashboard::setPromptAvailable(bool available)
+void Dashboard::openMonitor()
 {
-    showPrompt_->setEnabled(available);
+    tabs_->setCurrentWidget(monitor_);
+}
+
+void Dashboard::openRules()
+{
+    tabs_->setCurrentWidget(rulesPage_);
+}
+
+void Dashboard::revealEvent(std::uint64_t id)
+{
+    openMonitor();
+    present();
+    const auto row = std::ranges::find(activityRows_, id, &ActivityRow::id);
+    if (row != activityRows_.end()) monitor_->reveal(*row);
+    else showNotice("This event is no longer in recent activity.");
+}
+
+void Dashboard::setPendingCount(int count)
+{
+    showPrompt_->setText(count == 1 ? "1 pending request" : QString("%1 pending requests").arg(count));
+    showPrompt_->setVisible(count > 0);
+    hasPendingRequests_ = count > 0;
+    if (hasPendingRequests_ && controlConfirmation_) controlConfirmation_->reject();
+    refreshControls();
 }
 
 void Dashboard::setActivity(const std::vector<ActivityRow>& activity)
 {
     activityRows_ = activity;
+    monitor_->refresh();
     clearActivity_->setEnabled(!activityRows_.empty() || historyFailed_);
     if (activityRows_.empty()) {
         clearApplicationScope();
@@ -993,7 +1130,10 @@ void Dashboard::setActivity(const std::vector<ActivityRow>& activity)
     refreshDestinations();
     refreshReportedHosts();
     refreshActivityGroups();
+    // Restoring a selection must not scroll to it or expand a collapsed parent.
+    activityGroups_->setAutoScroll(false);
     refreshActivity();
+    activityGroups_->setAutoScroll(true);
 }
 
 void Dashboard::inspectApplication(const std::string& path, std::uint32_t uid)
@@ -1059,7 +1199,10 @@ void Dashboard::showAbout()
             " &nbsp; <a href=\"https://github.com/MohamedElashri/shoof/releases\">Releases</a>"
             " &nbsp; <a href=\"https://github.com/MohamedElashri/shoof/issues\">Report an issue</a>"
             "<br><a href=\"https://github.com/evilsocket/opensnitch\">OpenSnitch</a>"
-            " &nbsp; <a href=\"https://github.com/MohamedElashri/shoof/blob/main/LICENSE\">GPL-3.0-or-later</a>",
+            " &nbsp; <a href=\"https://github.com/MohamedElashri/shoof/blob/main/LICENSE\">GPL-3.0-or-later</a>"
+            "<br>IP geolocation by <a href=\"https://db-ip.com/\">DB-IP</a> "
+            "(<a href=\"https://creativecommons.org/licenses/by/4.0/\">CC BY 4.0</a>)"
+            " &nbsp; Map by <a href=\"https://www.naturalearthdata.com/\">Natural Earth</a>",
             dialog);
         links->setObjectName("aboutShoofLinks");
         links->setTextFormat(Qt::RichText);
@@ -1146,6 +1289,7 @@ void Dashboard::refreshAlertDetails()
 
 void Dashboard::setRules(const std::vector<RuleRow>& rules, bool truncated)
 {
+    if (controlConfirmation_) controlConfirmation_->reject();
     const auto* selected = rules_->item(rules_->currentRow(), 0);
     const auto selectedId = selected && selected->isSelected() ? selected->data(Qt::UserRole) : QVariant();
     const QSignalBlocker block(rules_);
@@ -1160,10 +1304,36 @@ void Dashboard::setRules(const std::vector<RuleRow>& rules, bool truncated)
         name->setData(Qt::UserRole, id);
         name->setData(ruleUsesListRole, row.usesList);
         name->setData(ruleDetailsRole, QString::fromStdString(row.details));
-        item(rules_, index, 1, QString::fromStdString(row.action));
-        item(rules_, index, 2, QString::fromStdString(row.duration));
-        item(rules_, index, 3, QString::fromStdString(row.match));
-        item(rules_, index, 4, QString::fromStdString(row.state));
+        if (!truncated && row.controllableEnabled.has_value()) {
+            name->setData(ruleEnabledRole, *row.controllableEnabled);
+        }
+        name->setData(ruleMatchRole, QString::fromStdString(row.match));
+        name->setData(ruleDurationRole, QString::fromStdString(row.duration));
+        name->setData(ruleStateRole, QString::fromStdString(row.state));
+        const bool enabled = row.state.starts_with("Enabled");
+        const bool disabled = row.state.starts_with("Disabled");
+        const bool permanent = row.duration == "always";
+        const std::array categories {
+            true, enabled, disabled, !permanent && !row.duration.empty(), permanent,
+            row.action == "allow", deniedAction(row.action),
+        };
+        static_assert(categories.size() == ruleCategories.size());
+        int flags = 0;
+        for (std::size_t category = 0; category < categories.size(); ++category) {
+            if (categories[category]) {
+                flags |= 1 << category;
+            }
+        }
+        name->setData(ruleCategoryRole, flags);
+        auto action = QString::fromStdString(row.action);
+        if (!action.isEmpty()) {
+            action[0] = action[0].toUpper();
+        }
+        item(rules_, index, 1, action);
+        const auto duration = permanent ? "Permanent" : row.duration == "until restart" ? "Until restart" : row.duration;
+        item(rules_, index, 2, QString::fromStdString(duration));
+        item(rules_, index, 3, QString::fromStdString(row.summary.empty() ? row.match : row.summary));
+        item(rules_, index, 4, enabled ? "Enabled" : disabled ? "Disabled" : QString::fromStdString(row.state));
         if (!truncated && !row.lookupName.empty()) {
             const auto [entry, inserted] = ruleRowsByName_.try_emplace(row.lookupName, index);
             if (!inserted) {
@@ -1177,6 +1347,7 @@ void Dashboard::setRules(const std::vector<RuleRow>& rules, bool truncated)
     if (selectedRow != -1) {
         rules_->setCurrentCell(selectedRow, 0);
     }
+    monitor_->setRules(rules, truncated);
     setListSources(rules, truncated);
     refreshRuleFilter();
     refreshActivitySelection();
@@ -1263,6 +1434,8 @@ void Dashboard::showListRules(int row)
     listSourceScopeBar_->show();
     const QSignalBlocker blockSearch(ruleSearch_);
     const QSignalBlocker blockLists(ruleListsOnly_);
+    const QSignalBlocker blockCategories(ruleCategories_);
+    ruleCategories_->setCurrentItem(ruleCategories_->topLevelItem(0));
     ruleSearch_->clear();
     ruleListsOnly_->setChecked(false);
     refreshRuleFilter();
@@ -1281,6 +1454,7 @@ void Dashboard::refreshRuleFilter()
 {
     const auto query = ruleSearch_->text().trimmed();
     const bool listsOnly = ruleListsOnly_->isChecked();
+    const int category = std::max(0, ruleCategories_->indexOfTopLevelItem(ruleCategories_->currentItem()));
     const int selectedRow = rules_->currentRow();
     const auto source = scopedListSource_ ? listSourceRules_.find(*scopedListSource_) : listSourceRules_.end();
     const auto matchesSearch = [&](int row) {
@@ -1289,22 +1463,39 @@ void Dashboard::refreshRuleFilter()
                 return true;
             }
         }
+        const auto* name = rules_->item(row, 0);
+        for (int role : {ruleMatchRole, ruleDurationRole, ruleStateRole, ruleDetailsRole}) {
+            if (name->data(role).toString().contains(query, Qt::CaseInsensitive)) {
+                return true;
+            }
+        }
         return false;
     };
 
     const QSignalBlocker block(rules_);
+    std::array<int, ruleCategories.size()> counts {};
     int visible = 0;
     for (int row = 0; row < rules_->rowCount(); ++row) {
         const auto* rule = rules_->item(row, 0);
         const bool usesList = rule->data(ruleUsesListRole).toBool();
         const bool inScope = !scopedListSource_ ||
             (source != listSourceRules_.end() && source->second.contains(rule->data(Qt::UserRole).toULongLong()));
-        const bool shown = inScope && (!listsOnly || usesList) && (query.isEmpty() || matchesSearch(row));
+        const auto flags = rule->data(ruleCategoryRole).toInt();
+        const bool matches = inScope && (!listsOnly || usesList) && (query.isEmpty() || matchesSearch(row));
+        if (matches) {
+            for (std::size_t i = 0; i < counts.size(); ++i) {
+                counts[i] += (flags >> i) & 1;
+            }
+        }
+        const bool shown = matches && (flags & (1 << category));
         rules_->setRowHidden(row, !shown);
         visible += shown;
     }
     if (selectedRow >= 0 && rules_->isRowHidden(selectedRow)) {
         rules_->clearSelection();
+    }
+    for (std::size_t i = 0; i < counts.size(); ++i) {
+        ruleCategories_->topLevelItem(i)->setText(1, QString::number(counts[i]));
     }
     ruleResults_->setText(QString("Showing %1 of %2 rules").arg(visible).arg(rules_->rowCount()));
     refreshRuleDetails();
@@ -1314,11 +1505,113 @@ void Dashboard::refreshRuleDetails()
 {
     const int row = rules_->currentRow();
     const auto* selected = rules_->item(row, 0);
-    const auto details = selected && selected->isSelected() && !rules_->isRowHidden(row)
-        ? selected->data(ruleDetailsRole).toString() : QString();
+    const bool visible = selected && selected->isSelected() && !rules_->isRowHidden(row);
+    ruleActivity_->setEnabled(visible && std::ranges::any_of(ruleRowsByName_, [row](const auto& entry) {
+        return entry.second == row;
+    }));
+    const auto enabled = visible ? selected->data(ruleEnabledRole) : QVariant();
+    toggleRule_->setText(!enabled.isValid() ? "Toggle rule..." :
+                         enabled.toBool() ? "Disable rule..." : "Enable rule...");
+    toggleRule_->setEnabled(enabled.isValid() && controls_.session && !controls_.busy && !hasPendingRequests_);
+    toggleRule_->setToolTip(enabled.isValid() ? "Change this rule in OpenSnitch" :
+                            "Select a unique, fully reported simple rule lasting until restart or permanently.");
+    const auto details = visible ? selected->data(ruleDetailsRole).toString() : QString();
+    ruleTitle_->setFullText(visible ? selected->text() : "Rule details");
+    QString summary;
+    if (visible) {
+        summary = QString("%1  |  %2  |  %3")
+                      .arg(rules_->item(row, 1)->text(), rules_->item(row, 2)->text(),
+                           selected->data(ruleStateRole).toString());
+        const auto match = rules_->item(row, 3)->text();
+        if (match != selected->data(ruleMatchRole).toString()) {
+            summary += '\n' + match;
+        }
+    }
+    ruleSummary_->setFullText(summary);
+    ruleSummary_->setVisible(visible);
     if (ruleDetails_->toPlainText() != details) {
         ruleDetails_->setPlainText(details);
     }
+}
+
+void Dashboard::setControls(const ControlState& state)
+{
+    if (controls_ == state) {
+        return;
+    }
+    if (controlConfirmation_) controlConfirmation_->reject();
+    if (controls_.busy && controls_.session != state.session) {
+        showNotice("OpenSnitch disconnected during a change. Check the rule or filtering state.");
+    } else if (!state.notice.empty() && state.notice != controls_.notice) {
+        showNotice(QString::fromStdString(state.notice));
+    }
+    controls_ = state;
+    refreshControls();
+}
+
+void Dashboard::refreshControls()
+{
+    const auto& state = controls_;
+    const bool supported = state.session && state.interception != Interception::Unavailable;
+    pauseFiltering_->setEnabled(supported && !state.busy && !hasPendingRequests_ && state.interception != Interception::Paused);
+    resumeFiltering_->setEnabled(supported && !state.busy && !hasPendingRequests_ && state.interception != Interception::Resumed);
+    for (auto* action : {pauseFiltering_, resumeFiltering_}) {
+        action->setStatusTip(supported ? QString() : "Requires a running OpenSnitch 1.7.2 or 1.8.0 firewall.");
+    }
+    refreshRuleDetails();
+}
+
+void Dashboard::confirmControl(bool enable, std::optional<std::uint64_t> ruleId)
+{
+    if (controlConfirmation_ || !controls_.session || controls_.busy || hasPendingRequests_) {
+        return;
+    }
+    if (isHidden() || isMinimized()) present();
+    const auto confirm = [this, session = controls_.session, ruleId, enable](QDialog* dialog, int accepted) {
+        controlConfirmation_ = dialog;
+        connect(dialog, &QDialog::finished, this, [=, this](int result) {
+            if (controlConfirmation_ != dialog) return;
+            controlConfirmation_.clear();
+            if (result == accepted && controls_.session == session && !controls_.busy && !hasPendingRequests_) {
+                emit controlRequested(session, ruleId, enable);
+            }
+        });
+        dialog->open();
+    };
+    QString action;
+    QString message;
+    if (ruleId) {
+        const int row = rules_->currentRow();
+        action = enable ? "Enable rule" : "Disable rule";
+        message = QString("%1 \"%2\"?\n\nAction: %3\nDuration: %4\n%5")
+                      .arg(action, rules_->item(row, 0)->text(), rules_->item(row, 1)->text(),
+                           rules_->item(row, 2)->text(), ruleDetails_->toPlainText());
+        auto* dialog = ruleConfirmation(this, action, message, action,
+            "OpenSnitch replaces the rule using this snapshot. This can overwrite external changes. "
+            "Permanent changes are saved to disk.");
+        confirm(dialog, QDialog::Accepted);
+        return;
+    } else {
+        action = enable ? "Resume filtering" : "Pause filtering";
+        message = enable
+            ? "Resume OpenSnitch application filtering and process monitoring for all users? "
+              "On iptables this can reset connection tracking."
+            : "Pause OpenSnitch application filtering and process monitoring for all users? "
+              "New connections can bypass application rules, including denials, until filtering resumes. "
+              "Closing Shoof will not resume filtering.";
+        if (enable && controls_.interception == Interception::Unknown) {
+            message += "\n\nOpenSnitch did not report the interception state. Resume only if you know it is paused. "
+                       "Enabling it twice can duplicate firewall rules.";
+        }
+    }
+    auto* box = new QMessageBox(QMessageBox::Warning, action, QString(),
+                                QMessageBox::Yes | QMessageBox::Cancel, this);
+    box->setTextFormat(Qt::PlainText);
+    box->setText(message);
+    box->button(QMessageBox::Yes)->setText(action);
+    box->setDefaultButton(QMessageBox::Cancel);
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    confirm(box, QMessageBox::Yes);
 }
 
 void Dashboard::setDaemonSettings(const DaemonSettings* settings)
@@ -1461,6 +1754,13 @@ void Dashboard::closeEvent(QCloseEvent* event)
 
 bool Dashboard::eventFilter(QObject* watched, QEvent* event)
 {
+    if (event->type() == QEvent::Hide && watched == hostFilter_->view()) {
+        // Let Qt commit the selected host before updating the popup's rows.
+        QTimer::singleShot(0, this, [this] {
+            refreshReportedHosts();
+            refreshActivity();
+        });
+    }
     if (event->type() != QEvent::ContextMenu || (watched != activity_ && watched != activity_->viewport())) {
         return QMainWindow::eventFilter(watched, event);
     }
@@ -1602,6 +1902,7 @@ const Dashboard::DestinationKey& Dashboard::destinationKey(const QTableWidgetIte
 
 void Dashboard::refreshReportedHosts()
 {
+    if (hostFilter_->view()->isVisible()) return;
     std::set<std::string> hosts;
     for (const auto& row : activityRows_) {
         if (hasExactReportedHost(row.host)) {
@@ -1851,7 +2152,8 @@ void Dashboard::refreshActivity()
         : std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
     const auto earliest = activityInterval_ ? activityInterval_->first
         : std::chrono::duration_cast<std::chrono::nanoseconds>(now - timeRange).count();
-    if (!rollingTime || activityRows_.empty()) {
+    activityLatest_ = latest;
+    if (activityInterval_ || activityRows_.empty()) {
         activityTimeRefresh_->stop();
     } else if (!activityTimeRefresh_->isActive()) {
         activityTimeRefresh_->start();
@@ -1901,7 +2203,7 @@ void Dashboard::refreshActivity()
         item(activity_, rowIndex, 3, QString::fromStdString(row.protocol));
         item(activity_, rowIndex, 4, displayUid(row.uid));
         auto* verdict = item(activity_, rowIndex, 5, QString::fromStdString(row.action));
-        if (row.action == "allow" || row.action == "deny") {
+        if (row.action == "allow" || deniedAction(row.action)) {
             auto font = verdict->font();
             font.setBold(true);
             verdict->setFont(font);
@@ -1940,7 +2242,11 @@ int Dashboard::currentRuleRow(const ActivityRow& activity) const
 void Dashboard::showActivityRule()
 {
     const auto* activity = selectedActivity();
-    const int row = activity ? currentRuleRow(*activity) : -1;
+    if (activity) showRule(currentRuleRow(*activity));
+}
+
+void Dashboard::showRule(int row)
+{
     if (row < 0) {
         return;
     }
@@ -1948,6 +2254,8 @@ void Dashboard::showActivityRule()
     clearListSourceScope();
     const QSignalBlocker blockSearch(ruleSearch_);
     const QSignalBlocker blockLists(ruleListsOnly_);
+    const QSignalBlocker blockCategories(ruleCategories_);
+    ruleCategories_->setCurrentItem(ruleCategories_->topLevelItem(0));
     ruleSearch_->clear();
     ruleListsOnly_->setChecked(false);
     refreshRuleFilter();
@@ -2089,7 +2397,8 @@ void Dashboard::draftRule(const ActivityRow* row)
     dialog->setWindowTitle("Draft a rule");
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     auto* layout = new QVBoxLayout(dialog);
-    auto* description = new QLabel("Save a disabled rule to import and review in OpenSnitch.", dialog);
+    auto* description = new QLabel("Every scope matches the executable and user below. "
+                                   "Save a disabled rule to import and review in OpenSnitch.", dialog);
     description->setWordWrap(true);
     layout->addWidget(description);
 
@@ -2102,6 +2411,14 @@ void Dashboard::draftRule(const ActivityRow* row)
     uid->setObjectName("ruleDraftUid");
     uid->setMaxLength(11);
     fields->addRow("User &ID", uid);
+    auto* scope = new QComboBox(dialog);
+    scope->setObjectName("ruleDraftScope");
+    scope->addItem("IP, protocol and port", static_cast<int>(RuleScope::ExactConnection));
+    scope->addItem("Hostname, protocol and port (any IP)", static_cast<int>(RuleScope::ReportedHost));
+    scope->addItem("Protocol and port, any destination", static_cast<int>(RuleScope::ProtocolPort));
+    scope->addItem("Protocol, any destination and port", static_cast<int>(RuleScope::AnyDestination));
+    scope->addItem("App, any protocol and destination", static_cast<int>(RuleScope::Application));
+    fields->addRow("Rule &scope", scope);
     auto* protocol = new QComboBox(dialog);
     protocol->setObjectName("ruleDraftProtocol");
     protocol->addItems({"tcp", "udp"});
@@ -2109,7 +2426,11 @@ void Dashboard::draftRule(const ActivityRow* row)
     auto* address = new QLineEdit(dialog);
     address->setObjectName("ruleDraftAddress");
     address->setMaxLength(INET6_ADDRSTRLEN);
-    fields->addRow("Destination &address", address);
+    fields->addRow("Destination IP &address", address);
+    auto* host = new QLineEdit(dialog);
+    host->setObjectName("ruleDraftHost");
+    host->setMaxLength(254);
+    fields->addRow("Destination &hostname", host);
     auto* port = new QLineEdit(dialog);
     port->setObjectName("ruleDraftPort");
     port->setMaxLength(11);
@@ -2129,6 +2450,9 @@ void Dashboard::draftRule(const ActivityRow* row)
         }
         protocol->setCurrentIndex(protocol->findText(QString::fromStdString(row->protocol)));
         address->setText(QString::fromStdString(row->address));
+        if (validReportedHost(row->host)) {
+            host->setText(QString::fromStdString(row->host));
+        }
         port->setText(QString::number(row->port));
     }
 
@@ -2136,7 +2460,22 @@ void Dashboard::draftRule(const ActivityRow* row)
     error->setObjectName("ruleDraftError");
     error->setTextFormat(Qt::PlainText);
     error->setWordWrap(true);
+    for (auto* field : {executable, uid, address, host, port}) {
+        connect(field, &QLineEdit::textChanged, error, &QLabel::clear);
+    }
+    connect(protocol, &QComboBox::currentIndexChanged, error, &QLabel::clear);
     layout->addWidget(error);
+    const auto selectedScope = [scope] { return static_cast<RuleScope>(scope->currentData().toInt()); };
+    const auto updateFields = [=] {
+        const auto match = selectedScope();
+        protocol->setEnabled(match != RuleScope::Application);
+        fields->setRowVisible(address, match == RuleScope::ExactConnection);
+        fields->setRowVisible(host, match == RuleScope::ReportedHost);
+        port->setEnabled(match != RuleScope::Application && match != RuleScope::AnyDestination);
+        error->clear();
+    };
+    connect(scope, &QComboBox::currentIndexChanged, dialog, updateFields);
+    updateFields();
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, dialog);
     auto* save = buttons->addButton("Save draft...", QDialogButtonBox::ActionRole);
     save->setObjectName("saveRuleDraft");
@@ -2145,8 +2484,10 @@ void Dashboard::draftRule(const ActivityRow* row)
     layout->addWidget(buttons);
     connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
     connect(save, &QPushButton::clicked, dialog, [=, this] {
+        const auto match = selectedScope();
+        const auto target = match == RuleScope::ReportedHost ? host->text() : address->text();
         const auto result = makeRuleDraft({executable->text(), uid->text(), protocol->currentText(),
-                                           address->text(), port->text(), action->currentData().toBool()});
+                                           target, port->text(), action->currentData().toBool(), match});
         error->setText(result.error);
         if (!result.error.isEmpty()) {
             return;

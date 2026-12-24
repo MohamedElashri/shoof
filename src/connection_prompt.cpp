@@ -1,4 +1,5 @@
 #include "connection_prompt.h"
+#include "ip_literal.h"
 
 #include <QButtonGroup>
 #include <QComboBox>
@@ -7,13 +8,20 @@
 #include <QIcon>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QMenu>
+#include <QMouseEvent>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QScreen>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QShortcut>
+#include <QShortcutEvent>
 #include <QStyle>
 #include <QTextLayout>
+#include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -24,14 +32,15 @@ namespace {
 constexpr int descriptionWidth = 380;
 
 // A DNS name can be one unbroken word as far as QLabel is concerned.
-QString wrapTarget(const QString& target, const QFont& font)
+QString wrapTarget(const QString& target, const QFont& font, int available)
 {
     QTextLayout layout(target, font);
     QTextOption option;
     option.setWrapMode(QTextOption::WrapAnywhere);
     layout.setTextOption(option);
     QStringList lines;
-    const int width = std::max(descriptionWidth, QFontMetrics(font).height() * 22);
+    // Let long names use more width at large font sizes to leave room for the rule choices.
+    const int width = std::max(descriptionWidth, std::min(available, QFontMetrics(font).height() * 30));
     layout.beginLayout();
     for (auto line = layout.createLine(); line.isValid(); line = layout.createLine()) {
         line.setLineWidth(width);
@@ -41,25 +50,63 @@ QString wrapTarget(const QString& target, const QFont& font)
     return lines.join('\n');
 }
 
+QString userId(uint32_t uid)
+{
+    return uid == std::numeric_limits<uint32_t>::max() ? "Unknown" : QString::number(uid);
+}
+
 QString describeRuleMatch(const Prompt& connection, RuleScope scope)
 {
     QString destination;
+    auto protocol = QString::fromStdString(connection.protocol);
     switch (scope) {
     case RuleScope::ExactConnection:
         destination = QString("Destination: %1\nPort: %2")
             .arg(QString::fromStdString(connection.address), QString::number(connection.port));
         break;
     case RuleScope::ReportedHost:
-        destination = QString("Reported host: %1 (case-insensitive)\nPort: %2")
+        destination = QString("Reported host: %1 (case-insensitive)\nPort: %2\n"
+                              "Matches this hostname even when its IP address changes.")
             .arg(QString::fromStdString(connection.host), QString::number(connection.port));
         break;
+    case RuleScope::ProtocolPort:
+        destination = QString("Destination: Any address\nPort: %1").arg(connection.port);
+        break;
+    case RuleScope::Application:
+        protocol = "Any";
+        [[fallthrough]];
     case RuleScope::AnyDestination:
         destination = "Destination: Any address and port";
         break;
     }
     return destination + QString("\nProtocol: %1\nUser ID: %2\nExecutable: %3")
-        .arg(QString::fromStdString(connection.protocol), QString::number(connection.uid),
-             QString::fromStdString(connection.path));
+        .arg(protocol, userId(connection.uid), QString::fromStdString(connection.path));
+}
+
+QString previousAddress(const Prompt& request, const std::vector<ActivityRow>& recent)
+{
+    if (request.host.empty() || request.uid == std::numeric_limits<uint32_t>::max()) {
+        return {};
+    }
+    const auto current = parseIpLiteral(QString::fromStdString(request.address));
+    if (!current) {
+        return {};
+    }
+    const auto host = QString::fromStdString(request.host);
+    // Activity is newest first. An observation can be a denial, so don't assume it connected.
+    for (const auto& row : recent) {
+        if (row.executableKey != request.path || row.uid != request.uid || row.protocol != request.protocol ||
+            row.port != request.port || !validReportedHost(row.host) ||
+            host.compare(QString::fromStdString(row.host), Qt::CaseInsensitive) != 0) {
+            continue;
+        }
+        const auto address = parseIpLiteral(QString::fromStdString(row.address));
+        if (address) {
+            const auto prior = formatIpLiteral(*address);
+            return prior == formatIpLiteral(*current) ? QString() : prior;
+        }
+    }
+    return {};
 }
 
 } // namespace
@@ -67,66 +114,112 @@ QString describeRuleMatch(const Prompt& connection, RuleScope scope)
 ConnectionPrompt::ConnectionPrompt()
 {
     setObjectName("connectionPrompt");
-    setWindowTitle("shoof connection request");
+    setWindowTitle("Shoof connection request");
     setWindowFlag(Qt::WindowStaysOnTopHint);
-    setMinimumWidth(508);
+    setMinimumWidth(std::min(496, screen()->availableSize().width()));
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
 
-    auto* summary = new QFrame(this);
+    // Keep both decisions and the countdown in view when details exceed a small screen.
+    content_ = new QScrollArea(this);
+    content_->setFrameShape(QFrame::NoFrame);
+    content_->setWidgetResizable(true);
+    content_->setFocusPolicy(Qt::NoFocus);
+    auto* body = new QWidget;
+    body->setBackgroundRole(QPalette::Base);
+    content_->setWidget(body);
+    layout->addWidget(content_, 1);
+    auto* sections = new QVBoxLayout(body);
+    sections->setContentsMargins(0, 0, 0, 0);
+    sections->setSpacing(0);
+    sections->setSizeConstraint(QLayout::SetMinAndMaxSize);
+
+    const bool compact = screen()->availableSize().height() < 720;
+    const int margin = compact ? 8 : 22;
+    const int vertical = compact ? 6 : 16;
+    auto* summary = new QFrame(body);
     summary->setObjectName("connectionSummary");
     auto* header = new QHBoxLayout(summary);
-    header->setContentsMargins(20, 16, 20, 16);
-    header->setSpacing(16);
+    header->setContentsMargins(margin, vertical, margin, vertical);
+    header->setSpacing(compact ? 8 : 14);
     icon_ = new QLabel(summary);
     icon_->setTextFormat(Qt::PlainText);
-    icon_->setFixedSize(72, 72);
+    const int iconSize = compact ? 40 : 50;
+    icon_->setFixedSize(iconSize, iconSize);
     icon_->setAlignment(Qt::AlignCenter);
     header->addWidget(icon_, 0, Qt::AlignTop);
     auto* description = new QVBoxLayout;
-    description->setSpacing(3);
+    description->setSpacing(4);
     header->addLayout(description, 1);
+    auto* intro = new QHBoxLayout;
+    intro->setSpacing(6);
     application_ = new QLabel(summary);
     application_->setObjectName("requestingApplication");
     auto heading = application_->font();
     heading.setBold(true);
-    heading.setPointSizeF(std::max(heading.pointSizeF(), 10.0) + 10);
+    heading.setPointSizeF(std::max(heading.pointSizeF(), 10.0) + 3);
     application_->setFont(heading);
-    description->addWidget(application_);
-
-    connection_ = new QHBoxLayout;
-    connection_->setSpacing(5);
+    intro->addWidget(application_);
     auto* lead = new QLabel("wants to connect to", summary);
-    connection_->addWidget(lead, 0, Qt::AlignTop);
+    lead->setProperty("muted", true);
+    intro->addWidget(lead);
+    intro->addStretch();
+    auto* activity = new QPushButton("Acti&vity", summary);
+    activity->setToolTip("View application activity");
+    activity->setAutoDefault(false);
+    connect(activity, &QPushButton::clicked, this, &ConnectionPrompt::activityRequested);
+    intro->addWidget(activity);
+    description->addLayout(intro);
     destination_ = new QLabel(summary);
     destination_->setObjectName("connectionDestination");
-    auto emphasis = destination_->font();
-    emphasis.setPointSizeF(std::max(emphasis.pointSizeF(), 10.0) + 1);
-    lead->setFont(emphasis);
-    emphasis.setBold(true);
-    destination_->setFont(emphasis);
-    connection_->addWidget(destination_, 1);
-    description->addLayout(connection_);
+    heading.setPointSizeF(heading.pointSizeF() + 2);
+    destination_->setFont(heading);
+    description->addWidget(destination_);
     endpoint_ = new QLabel(summary);
     endpoint_->setObjectName("connectionEndpoint");
-    path_ = new QLabel(summary);
-    for (auto* label : {application_, destination_, endpoint_, path_}) {
+    endpoint_->setProperty("muted", true);
+    description->addWidget(endpoint_);
+    for (auto* label : {application_, destination_, endpoint_}) {
         label->setTextFormat(Qt::PlainText);
     }
-    for (auto* label : {endpoint_, path_}) {
-        label->setProperty("muted", true);
-        description->addWidget(label);
-    }
-    layout->addWidget(summary);
+    sections->addWidget(summary);
 
     auto* options = new QVBoxLayout;
-    options->setContentsMargins(20, 14, 20, 16);
-    options->setSpacing(8);
-    layout->addLayout(options);
+    options->setContentsMargins(margin, compact ? 6 : 12, margin, vertical);
+    options->setSpacing(compact ? 4 : 10);
+    sections->addLayout(options);
+    auto bold = body->font();
+    bold.setBold(true);
+    notice_ = new QFrame(body);
+    notice_->setObjectName("addressChangeNotice");
+    auto* noticeLayout = new QVBoxLayout(notice_);
+    noticeLayout->setSpacing(3);
+    auto* title = new QLabel("Same hostname, new IP", notice_);
+    title->setFont(bold);
+    noticeLayout->addWidget(title);
+    previousAddress_ = new QLabel(notice_);
+    previousAddress_->setTextFormat(Qt::PlainText);
+    previousAddress_->setWordWrap(true);
+    noticeLayout->addWidget(previousAddress_);
+    notice_->hide();
+    options->addWidget(notice_);
+
     auto* tools = new QHBoxLayout;
-    duration_ = new QComboBox(this);
+    auto* lifetime = new QLabel("Duration", body);
+    lifetime->setFont(bold);
+    tools->addWidget(lifetime);
+    tools->addStretch();
+    chooser_ = new QMenu(this);
+    pending_ = new QPushButton(body);
+    pending_->setObjectName("pendingRequests");
+    pending_->setAutoDefault(false);
+    pending_->hide();
+    connect(pending_, &QPushButton::clicked, this, &ConnectionPrompt::pendingRequested);
+    tools->addWidget(pending_);
+    duration_ = new QComboBox(body);
     duration_->setAccessibleName("Rule duration");
+    lifetime->setBuddy(duration_);
     duration_->addItem("Once", static_cast<int>(Duration::Once));
     duration_->addItem("5 minutes", static_cast<int>(Duration::FiveMinutes));
     duration_->addItem("1 hour", static_cast<int>(Duration::OneHour));
@@ -134,78 +227,122 @@ ConnectionPrompt::ConnectionPrompt()
     duration_->addItem("Permanent", static_cast<int>(Duration::Permanent));
     new QShortcut(QKeySequence("Alt+D"), this, [this] { duration_->setFocus(); });
     tools->addWidget(duration_);
-    tools->addStretch();
-    auto* activity = new QPushButton("Acti&vity", this);
-    activity->setToolTip("View application activity");
-    activity->setAutoDefault(false);
-    connect(activity, &QPushButton::clicked, this, &ConnectionPrompt::activityRequested);
-    tools->addWidget(activity);
-    showDetails_ = new QPushButton("Deta&ils", this);
-    showDetails_->setToolTip("Show connection details");
-    showDetails_->setCheckable(true);
-    showDetails_->setAutoDefault(false);
-    tools->addWidget(showDetails_);
     options->addLayout(tools);
-    details_ = new QPlainTextEdit(this);
-    details_->setAccessibleName("Connection details");
-    details_->setReadOnly(true);
-    details_->setTabChangesFocus(true);
-    details_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Ignored);
-    details_->hide();
-    options->addWidget(details_, 1);
-    connect(showDetails_, &QPushButton::toggled, this, [this](bool shown) {
-        showDetails_->setToolTip(shown ? "Hide connection details" : "Show connection details");
-        details_->setVisible(shown);
-        fitToContent();
-    });
 
+    scopeTitle_ = new QLabel(body);
+    scopeTitle_->setFont(bold);
+    scopeTitle_->setTextFormat(Qt::PlainText);
+    options->addWidget(scopeTitle_);
     scopes_ = new QButtonGroup(this);
-    any_ = new QRadioButton("Any destination", this);
-    host_ = new QRadioButton(this);
-    address_ = new QRadioButton(this);
-    scopes_->addButton(any_, static_cast<int>(RuleScope::AnyDestination));
-    scopes_->addButton(host_, static_cast<int>(RuleScope::ReportedHost));
-    scopes_->addButton(address_, static_cast<int>(RuleScope::ExactConnection));
-    auto* choices = new QVBoxLayout;
-    choices->setSpacing(4);
-    for (auto* button : scopes_->buttons()) {
-        choices->addWidget(button);
-    }
-    options->addLayout(choices);
+    const auto choice = [&](RuleScope scope) {
+        auto* button = new QRadioButton(body);
+        scopes_->addButton(button, static_cast<int>(scope));
+        options->addWidget(button);
+        return button;
+    };
+    address_ = choice(RuleScope::ExactConnection);
+    host_ = choice(RuleScope::ReportedHost);
+    const auto disclosure = [&](const char* name, const char* text) {
+        auto* button = new QToolButton(body);
+        button->setObjectName(name);
+        button->setText(text);
+        button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        button->setCheckable(true);
+        button->setArrowType(Qt::RightArrow);
+        connect(button, &QToolButton::toggled, this, [button](bool shown) {
+            button->setArrowType(shown ? Qt::DownArrow : Qt::RightArrow);
+        });
+        options->addWidget(button, 0, Qt::AlignLeft);
+        return button;
+    };
+    showBroader_ = disclosure("broaderRules", "&Broader rules");
+    port_ = choice(RuleScope::ProtocolPort);
+    any_ = choice(RuleScope::AnyDestination);
+    choice(RuleScope::Application)->setText("Any protocol, address and port");
+    connect(showBroader_, &QToolButton::toggled, this, &ConnectionPrompt::updateScope);
     new QShortcut(QKeySequence("Alt+S"), this, [this] {
         if (duration() != Duration::Once) {
             scopes_->checkedButton()->setFocus();
         }
     });
+    showDetails_ = disclosure("technicalDetails", "Technical deta&ils");
+    details_ = new QPlainTextEdit(body);
+    details_->setAccessibleName("Connection details");
+    details_->setReadOnly(true);
+    details_->setTabChangesFocus(true);
+    details_->setFixedHeight(details_->fontMetrics().lineSpacing() * 6 + 16);
+    details_->hide();
+    options->addWidget(details_);
+    connect(showDetails_, &QToolButton::toggled, this, [this](bool shown) {
+        details_->setVisible(shown);
+        fitToContent();
+        if (shown) {
+            content_->ensureWidgetVisible(details_);
+        }
+    });
+    sections->addStretch();
 
-    auto* buttons = new QHBoxLayout;
-    deadline_ = new QLabel(this);
+    auto* actions = new QFrame(this);
+    actions->setObjectName("promptActions");
+    auto* buttons = new QHBoxLayout(actions);
+    buttons->setContentsMargins(margin, compact ? 6 : 12, margin, compact ? 6 : 12);
+    deadline_ = new QLabel(actions);
     deadline_->setProperty("muted", true);
     buttons->addWidget(deadline_);
     buttons->addStretch();
-    deny_ = new QPushButton(this);
-    allow_ = new QPushButton(this);
+    deny_ = new QPushButton(actions);
+    allow_ = new QPushButton(actions);
     deny_->setProperty("decision", "deny");
     allow_->setProperty("decision", "allow");
     for (auto* button : {deny_, allow_}) {
         button->setAutoDefault(false);
-        button->installEventFilter(this);
-        button->setMinimumWidth(104);
+        button->setMinimumWidth(90);
         buttons->addWidget(button);
     }
-    options->addLayout(buttons);
+    layout->addWidget(actions);
+    requestButtons_ = scopes_->buttons();
+    requestButtons_ << activity << pending_ << showBroader_ << showDetails_ << allow_ << deny_;
+    for (auto* button : requestButtons_) button->installEventFilter(this);
     connect(duration_, &QComboBox::currentIndexChanged, this, &ConnectionPrompt::updateScope);
     connect(scopes_, &QButtonGroup::idToggled, this, [this](int, bool checked) {
         if (checked) {
-            updateButtons();
+            updateScope();
         }
     });
     connect(allow_, &QPushButton::clicked, this, [this] { emit decisionRequested(Decision::Allow); });
     connect(deny_, &QPushButton::clicked, this, [this] { emit decisionRequested(Decision::Deny); });
 }
 
+void ConnectionPrompt::changeEvent(QEvent* event)
+{
+    QDialog::changeEvent(event);
+    if (isVisible() && (event->type() == QEvent::StyleChange || event->type() == QEvent::FontChange)) {
+        // Child controls receive the new style after the dialog.
+        QTimer::singleShot(0, this, &ConnectionPrompt::fitToContent);
+    }
+}
+
 bool ConnectionPrompt::eventFilter(QObject* watched, QEvent* event)
 {
+    // Qt normally animates mnemonic clicks on a timer. Finish the click while
+    // the request that received the shortcut is still on screen.
+    if (event->type() == QEvent::Shortcut && !static_cast<QShortcutEvent*>(event)->isAmbiguous()) {
+        static_cast<QAbstractButton*>(watched)->click();
+        return true;
+    }
+    // A queued request can replace the prompt before the mouse is released.
+    // Qt can re-arm a button on mouse movement even after setDown(false).
+    if (event->type() == QEvent::MouseButtonPress &&
+        static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton) {
+        pressedButton_ = watched;
+    } else if (event->type() == QEvent::MouseButtonDblClick ||
+               (event->type() == QEvent::MouseMove && pressedButton_ != watched)) {
+        return true;
+    } else if (event->type() == QEvent::MouseButtonRelease &&
+               static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton) {
+        if (pressedButton_ != watched) return true;
+        pressedButton_ = nullptr;
+    }
     // Some platforms activate a focused button with Return even with autoDefault off.
     if ((watched == allow_ || watched == deny_) &&
         (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease)) {
@@ -217,39 +354,51 @@ bool ConnectionPrompt::eventFilter(QObject* watched, QEvent* event)
     return QDialog::eventFilter(watched, event);
 }
 
-void ConnectionPrompt::setRequest(const Prompt& request)
+void ConnectionPrompt::setRequest(const Prompt& request, const std::vector<ActivityRow>& recent)
 {
+    pressedButton_ = nullptr;
+    for (auto* button : requestButtons_) button->setDown(false);
+    duration_->hidePopup();
     const auto path = QString::fromStdString(request.path);
     const auto executable = path.section('/', -1);
     const auto icon = QIcon::fromTheme(executable, QIcon::fromTheme("application-x-executable"))
                           .pixmap(icon_->size());
     if (icon.isNull()) {
         icon_->setStyleSheet("background: palette(highlight); color: palette(highlighted-text);"
-                             "border-radius: 14px; font-size: 26pt; font-weight: bold;");
+                             "border-radius: 11px; font-size: 18pt; font-weight: bold;");
         icon_->setText(executable.left(1).toUpper());
     } else {
         icon_->setStyleSheet({});
         icon_->setPixmap(icon);
     }
-    application_->setText(application_->fontMetrics().elidedText(
-        executable.isEmpty() ? path : executable, Qt::ElideMiddle, descriptionWidth));
-    path_->setText(path_->fontMetrics().elidedText(path, Qt::ElideMiddle, descriptionWidth));
+    const auto name = executable.isEmpty() ? path : executable;
+    application_->setText(application_->fontMetrics().elidedText(name, Qt::ElideMiddle, 200));
+    application_->setToolTip(QString("<qt>%1</qt>").arg(path.toHtmlEscaped()));
+    scopeTitle_->setText(QString("Apply to %1 for UID %2")
+                             .arg(scopeTitle_->fontMetrics().elidedText(name, Qt::ElideMiddle, 210), userId(request.uid)));
 
     const auto host = QString::fromStdString(request.host);
     const auto address = QString::fromStdString(request.address);
     const auto port = QString::number(request.port);
     const auto target = host.isEmpty() ? address : host;
-    const bool inlineTarget = destination_->fontMetrics().horizontalAdvance(target) <= 240;
-    connection_->setDirection(inlineTarget ? QBoxLayout::LeftToRight : QBoxLayout::TopToBottom);
-    destination_->setText(inlineTarget ? target : wrapTarget(target, destination_->font()));
-    const auto transport = QString("%1 port %2").arg(QString::fromStdString(request.protocol).toUpper(), port);
+    auto* header = destination_->parentWidget()->layout();
+    int available = screen()->availableSize().width() - 2 * header->contentsMargins().left();
+    available -= icon_->width() + header->spacing() + style()->pixelMetric(QStyle::PM_ScrollBarExtent);
+    destination_->setText(wrapTarget(target, destination_->font(), available));
+    const auto protocol = QString::fromStdString(request.protocol).toUpper();
+    const auto transport = QString("%1 port %2").arg(protocol, port);
     endpoint_->setText(host.isEmpty() ? transport : QString("%1  |  %2").arg(address, transport));
     // Refresh the header size before the dialog adjusts to a multi-line name.
-    destination_->parentWidget()->layout()->activate();
-    address_->setText(QString("Only %1 on port %2").arg(address, port));
+    header->activate();
+    updateAddressNotice(request, recent);
+    any_->setText(QString("%1 to any address and port").arg(protocol));
+    port_->setText(QString("%1 to any address on port %2").arg(protocol, port));
+    address_->setText(QString("Only %1 on %2").arg(address, transport));
     hasHost_ = !host.isEmpty();
-    const auto shortHost = host_->fontMetrics().elidedText(host, Qt::ElideMiddle, 280);
-    host_->setText(QString("Only %1 on port %2").arg(shortHost, port));
+    const auto shortHost = host_->fontMetrics().elidedText(host, Qt::ElideMiddle, 200);
+    host_->setText(QString("%1 on %2, even if its IP changes").arg(shortHost, transport));
+    host_->setToolTip(hasHost_ ? QString("Matches %1 on port %2 even when its IP address changes.").arg(host, port)
+                               : QString());
     address_->setChecked(true);
 
     auto details = describeRuleMatch(request, RuleScope::ExactConnection);
@@ -258,6 +407,7 @@ void ConnectionPrompt::setRequest(const Prompt& request)
     }
     details_->setPlainText(details);
     showDetails_->setChecked(false);
+    showBroader_->setChecked(false);
     const bool canCreateRule = request.uid != std::numeric_limits<uint32_t>::max();
     const auto initialDuration = canCreateRule ? Duration::UntilRestart : Duration::Once;
     duration_->setEnabled(canCreateRule);
@@ -266,7 +416,53 @@ void ConnectionPrompt::setRequest(const Prompt& request)
     updateScope();
     allow_->setEnabled(true);
     deny_->setEnabled(true);
+    // On Wayland a closed popup can leave Qt's application focus on Details
+    // while the inactive dialog still remembers a decision button.
+    showDetails_->clearFocus();
     showDetails_->setFocus();
+    content_->verticalScrollBar()->setValue(0);
+}
+
+void ConnectionPrompt::updateAddressNotice(const Prompt& request, const std::vector<ActivityRow>& recent)
+{
+    const auto previous = previousAddress(request, recent);
+    const auto text = previous.isEmpty() ? QString() :
+        QString("OpenSnitch previously reported %1 for this app. An IP-only rule for that address would miss this one.")
+            .arg(previous);
+    if (previousAddress_->text() == text) return;
+    previousAddress_->setText(text);
+    notice_->setVisible(!previous.isEmpty());
+    fitToContent();
+}
+
+void ConnectionPrompt::showPendingRequests(const std::vector<Prompt>& requests, uint64_t current)
+{
+    chooser_->clear();
+    for (const auto& request : requests) {
+        const auto name = QString::fromStdString(request.path).section('/', -1);
+        const auto host = QString::fromStdString(request.host);
+        const auto endpoint = QString::fromStdString(request.address) + "  " +
+                              QString::fromStdString(request.protocol).toUpper() + " " + QString::number(request.port);
+        const auto title = name + " (UID " + userId(request.uid) + ")  /  " + host + "  " + endpoint;
+        auto label = chooser_->fontMetrics().elidedText(title.simplified(), Qt::ElideMiddle, 560);
+        auto* action = chooser_->addAction(label.replace("&", "&&"), this, [this, id = request.id] {
+            emit pendingSelected(id);
+        });
+        action->setCheckable(true);
+        action->setChecked(current == request.id);
+    }
+    if (!chooser_->isEmpty()) chooser_->popup(pending_->mapToGlobal(pending_->rect().bottomLeft()));
+}
+
+void ConnectionPrompt::setPendingCount(int count)
+{
+    chooser_->close();
+    const auto label = count > 1 ? QString("%1 pending").arg(count) : QString();
+    if (pending_->text() != label) {
+        pending_->setText(label);
+        pending_->setVisible(count > 1);
+        fitToContent();
+    }
 }
 
 void ConnectionPrompt::updateDeadline(const Prompt& request)
@@ -310,10 +506,16 @@ void ConnectionPrompt::updateScope()
     const bool reusable = duration() != Duration::Once;
     if (!reusable) {
         address_->setChecked(true);
+        showBroader_->setChecked(false);
     }
-    any_->setVisible(reusable);
-    host_->setVisible(reusable && hasHost_);
-    address_->setVisible(reusable);
+    scopeTitle_->setVisible(reusable);
+    showBroader_->setVisible(reusable);
+    for (auto* button : scopes_->buttons()) {
+        // Never hide a selected broad scope when the disclosure is collapsed.
+        const bool shown = button == host_ ? hasHost_ :
+            button == address_ || showBroader_->isChecked() || button->isChecked();
+        button->setVisible(reusable && shown);
+    }
     updateButtons();
     fitToContent();
 }
@@ -321,13 +523,20 @@ void ConnectionPrompt::updateScope()
 void ConnectionPrompt::fitToContent()
 {
     // adjustSize() caps the width at two thirds of the screen and can clip the port.
+    auto* body = content_->widget();
+    body->layout()->activate();
     layout()->activate();
     auto available = screen()->availableSize();
     available.rheight() -= style()->pixelMetric(QStyle::PM_TitleBarHeight);
-    auto preferred = sizeHint();
-    if (!details_->isHidden()) {
-        // Let the scrollable details take the remaining space before shrinking buttons.
-        preferred.rheight() += details_->fontMetrics().lineSpacing() * 7 + 16;
+    auto* buttons = static_cast<QBoxLayout*>(deny_->parentWidget()->layout());
+    buttons->setDirection(QBoxLayout::LeftToRight);
+    if (buttons->totalSizeHint().width() > available.width()) {
+        buttons->setDirection(QBoxLayout::TopToBottom);
+    }
+    const auto actions = deny_->parentWidget()->sizeHint();
+    QSize preferred(std::max(body->sizeHint().width(), actions.width()), body->sizeHint().height() + actions.height());
+    if (preferred.height() > available.height()) {
+        preferred.rwidth() += style()->pixelMetric(QStyle::PM_ScrollBarExtent);
     }
     resize(preferred.boundedTo(available));
 }

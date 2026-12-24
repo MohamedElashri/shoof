@@ -67,10 +67,9 @@ void copyRule(const shoof_legacy::Rule& source, protocol::Rule& result)
         match->set_type(original.type());
         match->set_operand(original.operand());
         match->set_sensitive(original.sensitive());
+        match->set_data(original.data());
         if (original.type() == "list") {
             readPredicates(original.data(), *match);
-        } else {
-            match->set_data(original.data());
         }
     }
 }
@@ -92,6 +91,12 @@ Status copyDecision(const protocol::Rule& source, shoof_legacy::Rule& result)
         // An empty list would match every connection in that daemon.
         if (original.list().empty()) {
             return {StatusCode::INTERNAL, "Cannot send an empty compound rule"};
+        }
+        // A toggle uses the original inventory JSON, including omitted defaults.
+        // New prompt decisions have only the structured list below.
+        if (!original.data().empty()) {
+            match->set_data(original.data());
+            return Status::OK;
         }
         QJsonArray predicates;
         for (const auto& condition : original.list()) {
@@ -172,16 +177,30 @@ Status LegacyUiService::Ping(grpc::ServerContext* context, const shoof_legacy::P
 }
 
 Status LegacyUiService::Notifications(
-    grpc::ServerContext*,
+    grpc::ServerContext* context,
     grpc::ServerReaderWriter<shoof_legacy::Notification, shoof_legacy::NotificationReply>* stream)
 {
-    return service_.watchNotifications([&] {
-        shoof_legacy::NotificationReply greeting;
-        return stream->Read(&greeting) && greeting.id() == 0 && greeting.code() == shoof_legacy::OK &&
-               greeting.data().empty();
-    }, [&] {
-        shoof_legacy::NotificationReply unexpected;
-        return stream->Read(&unexpected);
+    return service_.watchNotifications(context, [&](protocol::NotificationReply& reply) {
+        shoof_legacy::NotificationReply original;
+        if (!stream->Read(&original)) {
+            return false;
+        }
+        reply.set_id(original.id());
+        reply.set_code(static_cast<protocol::NotificationReplyCode>(original.code()));
+        reply.set_data(original.data());
+        return true;
+    }, [&](const protocol::Notification& command) {
+        // Legacy actions 1 and 2 load/unload the entire firewall. Never forward
+        // a modern interception action by numeric value.
+        if ((command.type() != protocol::ENABLE_RULE && command.type() != protocol::DISABLE_RULE) ||
+            command.rules_size() != 1) {
+            return false;
+        }
+        shoof_legacy::Notification legacy;
+        legacy.set_id(command.id());
+        legacy.set_type(command.type() == protocol::ENABLE_RULE ? shoof_legacy::ENABLE_RULE
+                                                                 : shoof_legacy::DISABLE_RULE);
+        return copyDecision(command.rules(0), *legacy.add_rules()).ok() && stream->Write(legacy);
     });
 }
 

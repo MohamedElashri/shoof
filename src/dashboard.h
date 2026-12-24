@@ -3,6 +3,7 @@
 #include "dashboard_data.h"
 
 #include <QMainWindow>
+#include <QPointer>
 
 #include <cstddef>
 #include <compare>
@@ -15,6 +16,7 @@
 #include <vector>
 
 class ActivityTrend;
+class NetworkMonitor;
 class QAction;
 class QByteArray;
 class QCheckBox;
@@ -33,6 +35,8 @@ class QTreeWidget;
 class QTreeWidgetItem;
 
 class Dashboard final : public QMainWindow {
+    Q_OBJECT
+
 public:
     using SaveActivityNote = std::function<bool(std::uint64_t, std::string)>;
 
@@ -43,17 +47,26 @@ public:
     void present();
     void showAbout();
     void setStatus(const QString& status);
-    void setPromptAvailable(bool available);
+    void setPendingCount(int count);
+    void openMonitor();
+    void openRules();
+    void revealEvent(std::uint64_t id);
+    QAction* pauseAction() const { return pauseFiltering_; }
+    QAction* resumeAction() const { return resumeFiltering_; }
     void setActivity(const std::vector<ActivityRow>& activity);
     void inspectApplication(const std::string& path, std::uint32_t uid);
     void setAlerts(const std::vector<AlertRow>& alerts);
     void setRules(const std::vector<RuleRow>& rules, bool truncated = false);
+    void setControls(const ControlState& state);
     void setDaemonSettings(const DaemonSettings* settings);
     void setDaemonCounters(const std::optional<DaemonCounters>& counters,
                            std::chrono::steady_clock::time_point now);
     void setSystemFirewall(bool ready, std::shared_ptr<const SystemFirewallSnapshot> snapshot);
     void setHistoryOptions(bool enabled, bool available, bool failed);
     void showNotice(const QString& message);
+
+signals:
+    void controlRequested(std::uint64_t session, std::optional<std::uint64_t> ruleId, bool enable);
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -70,8 +83,11 @@ private:
     void refreshActivitySelection();
     int currentRuleRow(const ActivityRow& activity) const;
     void showActivityRule();
+    void showRule(int row);
     void refreshRuleFilter();
     void refreshRuleDetails();
+    void refreshControls();
+    void confirmControl(bool enable, std::optional<std::uint64_t> ruleId = {});
     void setListSources(const std::vector<RuleRow>& rules, bool truncated);
     void refreshListSources();
     std::optional<RuleListSource> listSourceAt(int row) const;
@@ -125,6 +141,7 @@ private:
     QLabel* status_;
     QPushButton* showPrompt_;
     QTabWidget* tabs_;
+    NetworkMonitor* monitor_;
     QWidget* activityPage_;
     QLineEdit* applicationFilter_;
     QTableWidget* applications_;
@@ -144,6 +161,7 @@ private:
     QComboBox* timeFilter_;
     QComboBox* hostFilter_;
     QTimer* activityTimeRefresh_;
+    std::int64_t activityLatest_ = 0;
     ActivityTrend* activityTrend_;
     QTreeWidget* activityGroups_;
     QTableWidget* activity_;
@@ -155,12 +173,23 @@ private:
     QPushButton* editActivityNote_;
     QPushButton* exportActivity_;
     QWidget* rulesPage_;
+    ControlState controls_;
+    QPointer<QDialog> controlConfirmation_;
+    bool hasPendingRequests_ = false;
+    QAction* pauseFiltering_;
+    QAction* resumeFiltering_;
+    QPushButton* toggleRule_;
+    QPushButton* ruleActivity_;
     QWidget* listSourceScopeBar_;
     QLineEdit* listSourceScope_;
+    QTreeWidget* ruleCategories_;
     QLineEdit* ruleSearch_;
     QCheckBox* ruleListsOnly_;
     QLabel* ruleResults_;
     QTableWidget* rules_;
+    class RuleLabel;
+    RuleLabel* ruleTitle_;
+    RuleLabel* ruleSummary_;
     QPlainTextEdit* ruleDetails_;
     QLineEdit* listSourceSearch_;
     QTableWidget* listSources_;

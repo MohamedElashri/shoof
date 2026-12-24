@@ -5,9 +5,15 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 inline constexpr int activityLimit = 250;
+
+inline bool deniedAction(std::string_view action)
+{
+    return action == "deny" || action == "reject";
+}
 
 struct ActivityRow {
     std::uint64_t id;
@@ -51,6 +57,18 @@ struct RuleRow {
     std::vector<RuleListSource> listSources = {};
     bool listSourcesLimited = false;
     std::string lookupName = {};
+    std::optional<bool> controllableEnabled = {};
+    std::string summary = {};
+};
+
+enum class Interception { Unavailable, Unknown, Paused, Resumed };
+
+struct ControlState {
+    std::uint64_t session = 0;
+    Interception interception = Interception::Unavailable;
+    bool busy = false;
+    std::string notice;
+    auto operator<=>(const ControlState&) const = default;
 };
 
 struct DaemonSettings {

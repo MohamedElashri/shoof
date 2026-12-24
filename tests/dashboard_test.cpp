@@ -1,15 +1,23 @@
 #include "dashboard.h"
+#include "country_map.h"
+#include <QTextBrowser>
+#include <QDateTime>
+#include "theme_preferences.h"
 
+#include <QAbstractProxyModel>
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QContextMenuEvent>
+#include <QDBusVariant>
 #include <QDialogButtonBox>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QEvent>
 #include <QFile>
 #include <QFileDialog>
+#include <QFileSystemModel>
 #include <QHeaderView>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -17,16 +25,22 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
+#include <QMenuBar>
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QPushButton>
+#include <QScrollBar>
+#include <QSettings>
+#include <QShortcut>
 #include <QSplitter>
 #include <QStatusBar>
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QThread>
+#include <QToolTip>
 #include <QTreeWidget>
 
 #include <algorithm>
@@ -62,6 +76,387 @@ int tabIndex(const QTabWidget& tabs, const QString& name)
         }
     }
     throw std::runtime_error("Expected a dashboard tab");
+}
+
+void exerciseThemePreferences(Dashboard& dashboard)
+{
+    auto* preferences = dashboard.menuBar()->findChild<ThemePreferences*>();
+    require(preferences && dashboard.menuBar()->actions().contains(preferences->menuAction()),
+            "Expected a Preferences menu");
+    auto* themes = preferences->actions().first()->menu();
+    require(themes && themes->actions().size() == 3, "Expected three theme choices");
+    auto* system = themes->actions().at(0);
+    auto* light = themes->actions().at(1);
+    auto* dark = themes->actions().at(2);
+    const auto isDark = [&] { return dashboard.palette().base().color().lightness() < 128; };
+    const auto reportScheme = [&](uint scheme) {
+        require(QMetaObject::invokeMethod(preferences, "settingChanged",
+                                         Q_ARG(QString, "org.freedesktop.appearance"),
+                                         Q_ARG(QString, "color-scheme"),
+                                         Q_ARG(QDBusVariant, QDBusVariant(scheme))),
+                "Could not deliver a desktop theme change");
+    };
+    require(system->isChecked() && !light->isChecked() && !dark->isChecked(), "System must be the default");
+    reportScheme(1);
+    require(isDark(), "System must follow a dark desktop");
+    light->trigger();
+    require(!isDark() && light->isChecked() && !system->isChecked(), "Light must override a dark desktop");
+    reportScheme(2);
+    dark->trigger();
+    require(isDark() && dark->isChecked() && !light->isChecked(), "Dark must override a light desktop");
+    reportScheme(1);
+    reportScheme(2);
+    require(isDark() && QSettings("shoof", "shoof").value("theme") == "dark",
+            "Explicit choices must persist across system changes");
+    system->trigger();
+    require(!isDark() && !dark->isChecked(), "Follow system must use the latest desktop preference");
+    require(QSettings("shoof", "shoof").value("theme") == "system", "Follow system must replace the saved override");
+}
+
+void exerciseMonitor(Dashboard& dashboard)
+{
+    auto* tabs = dashboard.findChild<QTabWidget*>();
+    auto* tree = dashboard.findChild<QTreeWidget*>("monitorConnections");
+    auto* search = dashboard.findChild<QLineEdit*>("monitorSearch");
+    auto* grouping = dashboard.findChild<QComboBox*>("monitorGrouping");
+    auto* action = dashboard.findChild<QComboBox*>("monitorAction");
+    auto* country = dashboard.findChild<QComboBox*>("monitorCountry");
+    auto* period = dashboard.findChild<QComboBox*>("monitorPeriod");
+    auto* details = dashboard.findChild<QTextBrowser*>("monitorDetails");
+    auto* rule = dashboard.findChild<QPushButton*>("monitorRule");
+    auto* draft = dashboard.findChild<QPushButton*>("monitorDraft");
+    auto* pending = dashboard.findChild<QPushButton*>("showPending");
+    auto* views = dashboard.findChild<QPushButton*>("moreViews");
+    require(tabs && tree && search && grouping && action && country && period && details && rule && draft &&
+                pending && views && views->menu() && views->menu()->actions().size() == 7 &&
+                tabs->currentWidget()->objectName() == "networkMonitor", "Missing default monitor or secondary views");
+    dashboard.setPendingCount(3);
+    require(pending->isVisible() && pending->text().contains("3"), "Missing pending count");
+    dashboard.setPendingCount(0);
+    require(!pending->isVisible(), "Pending shortcut shown for an empty queue");
+    require(countryCode("8.8.8.8") == "US" && countryCode("::ffff:8.8.8.8") == "US" &&
+                countryCode("1.1.1.1") == "AU" && countryCode("2001:4860:4860::8888") == "CA",
+            "Bundled IPv4 or IPv6 lookup disagrees with the pinned country ranges");
+    for (const auto* ip : {"192.0.2.1", "127.0.0.1", "10.0.0.1", "100.64.0.1", "192.168.1.2",
+                           "::1", "fe80::1", "fc00::1", "2001:db8::1", "3fff:fff::1", "2001:2::1", "invalid"}) {
+        require(countryCode(ip).isEmpty(), "Local or unknown address mapped to a country");
+    }
+    const auto now = QDateTime::currentMSecsSinceEpoch() * 1'000'000LL;
+    std::vector<ActivityRow> rows {
+        {7, now - 1, "/bin/app", "8.8.8.8", "one.example", "tcp", "allow", 443, 1000, "/bin/app", "<b>note</b>", "r"},
+        {6, now - 2, "/bin/app", "8.8.8.8", "one.example", "tcp", "deny", 443, 1000, "/bin/app"},
+        {5, now - 3, "/bin/app", "1.1.1.1", "one.example", "tcp", "allow", 443, 1000, "/bin/app"},
+        {4, now - 4, "/bin/app", "8.8.8.8", "one.example", "tcp", "reject", 443, 1001, "/bin/app"},
+        {3, 5, "/bin/app", "10.0.0.1", "", "udp", "allow", 53, 1000, "/bin/app"},
+        {2, 4, "/opt/app", "8.8.8.8", "one.example", "tcp", "allow", 443, 1000, "/opt/app"},
+    };
+    dashboard.setActivity(rows);
+    auto* first = tree->topLevelItem(0);
+    require(tree->topLevelItemCount() == 3 && first->childCount() == 3 &&
+                first->child(0)->text(1) == "Mixed" && first->child(0)->text(2) == "2",
+            "App, UID, address or decision merged incorrectly");
+    tree->setCurrentItem(first);
+    require(!draft->isEnabled(), "A group with multiple endpoints offered a draft");
+    tree->setCurrentItem(first->child(0));
+    require(details->toPlainText().contains("<b>note</b>") && details->toPlainText().contains("several IPs") &&
+                draft->isEnabled() && !rule->isVisible(), "Incorrect latest-event inspector or unsafe markup");
+    first->setExpanded(false);
+    require(tree->currentItem() == first && !draft->isEnabled(), "A collapsed connection kept its actions");
+    dashboard.setActivity(rows);
+    first = tree->topLevelItem(0);
+    require(!first->isExpanded() && tree->currentItem() == first, "A refresh reopened a collapsed group");
+    first->setExpanded(true);
+    tree->setCurrentItem(first->child(0));
+    RuleRow known {"r", "allow", "always", "match", "Enabled", 1, false, {}, {}, false, "r"};
+    dashboard.setRules({known, known});
+    require(!rule->isVisible(), "Ambiguous reported rule offered a link");
+    dashboard.setRules({known}, true);
+    require(!rule->isVisible(), "Incomplete inventory offered a link");
+    dashboard.setRules({known});
+    require(rule->isVisible() && details->toPlainText().contains("permanent"), "Missing unique rule details");
+    std::reverse(rows.begin(), rows.end());
+    dashboard.setActivity(rows);
+    require(tree->currentItem() && tree->currentItem()->text(2) == "2" && details->toPlainText().contains("<b>note</b>"),
+            "A new snapshot lost the selection or changed the latest event");
+    rule->click();
+    require(tabs->currentIndex() == tabIndex(*tabs, "&Rules") &&
+                tabs->currentWidget()->findChild<QTableWidget*>()->currentRow() == 0, "Monitor link missed its rule");
+    auto* history = dashboard.findChild<QPushButton*>("ruleActivity");
+    require(history && history->isEnabled(), "A unique rule did not link back to its events");
+    history->click();
+    require(tabs->currentWidget()->objectName() == "networkMonitor" && search->text() == "rule:r" &&
+                tree->topLevelItemCount() == 1 && tree->topLevelItem(0)->text(2) == "1",
+            "Rule activity matched unrelated events");
+    search->clear();
+    grouping->setCurrentIndex(1);
+    require(tree->topLevelItemCount() == 3 && tree->topLevelItem(0)->childCount() == 3,
+            "Destination view lost applications");
+    search->setText("ONE.EXAMPLE");
+    action->setCurrentText("Denied");
+    require(tree->topLevelItemCount() == 1 && tree->topLevelItem(0)->text(2) == "2",
+            "Decision filter missed deny or reject");
+    action->setCurrentIndex(0);
+    search->clear();
+    period->setCurrentIndex(1);
+    require(tree->topLevelItemCount() == 2, "Time filter retained old observations");
+    period->setCurrentIndex(0);
+    auto* map = dashboard.findChild<CountryMap*>();
+    auto* showMap = dashboard.findChild<QPushButton*>("showMap");
+    auto* meter = dashboard.findChild<QPushButton*>("showBandwidth");
+    require(map && showMap && meter, "Missing geographic or bandwidth views");
+    showMap->click();
+    QApplication::processEvents();
+    require(map->isVisible() && country->isVisible(), "Map country filter missing");
+    country->showPopup();
+    QApplication::processEvents();
+    country->view()->setCurrentIndex(country->model()->index(country->findData("US"), 0));
+    auto updated = rows;
+    require(std::erase_if(updated, [](const auto& row) { return row.address == "1.1.1.1"; }) == 1,
+            "Expected one Australian destination to disappear during refresh");
+    dashboard.setActivity(updated);
+    require(country->view()->currentIndex().data(Qt::UserRole) == "US" && country->currentIndex() == 0 &&
+                country->findData("AU") >= 0,
+            "A live update changed the highlighted or applied country");
+    country->hidePopup();
+    QApplication::processEvents();
+    require(country->findData("AU") < 0 && country->currentIndex() == 0,
+            "The closed country filter did not catch up with live observations");
+    dashboard.setActivity(rows);
+    // Click central USA on the equirectangular map.
+    const auto scale = std::min(map->width() / 360.0, map->height() / 180.0);
+    const QPointF point(map->width() / 2.0 - 100 * scale, map->height() / 2.0 - 39 * scale);
+    QMouseEvent hover(QEvent::MouseMove, point, map->mapToGlobal(point),
+                      Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(map, &hover);
+    require(QToolTip::text().contains("4 events"), "The map did not show the current country count");
+    dashboard.setActivity({rows.back()});
+    require(QToolTip::text().endsWith("(1 event)"), "The map hover retained the previous event count");
+    dashboard.setActivity({});
+    require(map->cursor().shape() != Qt::PointingHandCursor, "An empty country still appeared clickable");
+    dashboard.setActivity(rows);
+    QMouseEvent click(QEvent::MouseButtonPress, point, map->mapToGlobal(point),
+                      Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(map, &click);
+    require(country->currentData() == "US" && tree->topLevelItemCount() == 1 &&
+                tree->topLevelItem(0)->text(2) == "4", "Map did not filter by the clicked country");
+    search->setText("no match");
+    require(tree->topLevelItemCount() == 0 && country->currentData() == "US", "Country filter lost on empty results");
+    meter->click();
+    require(dashboard.findChild<QWidget*>("bandwidthMeter")->isVisible(), "Bandwidth view missing");
+    dashboard.revealEvent(7);
+    require(search->text().isEmpty() && country->currentIndex() == 0 && tree->currentItem() && rule->isVisible(),
+            "Opening recent connection failed to reveal its group");
+    meter->click();
+    showMap->click();
+    dashboard.findChild<QPushButton*>("monitorFilters")->click();
+    dashboard.findChild<QPushButton*>("monitorLog")->click();
+    require(tabs->currentIndex() == tabIndex(*tabs, "&Activity") &&
+                tabs->currentWidget()->findChild<QTableWidget*>()->currentRow() == 5,
+            "Event log opened the wrong observation");
+    auto* log = tabs->currentWidget()->findChild<QTableWidget*>();
+    dashboard.revealEvent(6);
+    require(tabs->currentIndex() == tabIndex(*tabs, "&Activity") && log->currentRow() == 4 &&
+                cell(*log, log->currentRow(), 5) == "deny",
+            "An older denial in Recent decisions opened the newer allow for that endpoint");
+    auto* logFilter = dashboard.findChild<QComboBox*>("activityActionFilter");
+    logFilter->setCurrentText("Denied");
+    require(log->rowCount() == 2, "The event log and monitor disagree on rejected connections");
+    logFilter->setCurrentText("Other or unavailable");
+    require(log->rowCount() == 0, "A rejected connection also appeared under Other");
+    logFilter->setCurrentIndex(0);
+    auto* find = dashboard.findChild<QShortcut*>();
+    require(find && find->key() == QKeySequence::Find, "Missing Find shortcut");
+    log->setFocus();
+    find->activated();
+    require(dashboard.focusWidget() == dashboard.findChild<QLineEdit*>("activityExecutableFilter"),
+            "Find targeted an invisible scope instead of the event log search");
+    grouping->setCurrentIndex(0);
+    auto other = rows.back();
+    other.id = 8;
+    other.address = "::ffff:8.8.8.8";
+    dashboard.setActivity({rows.back(), other});
+    dashboard.revealEvent(7);
+    require(!details->toPlainText().contains("several IPs"), "An IPv4-mapped spelling triggered a changed-IP warning");
+    other.host = "ONE.EXAMPLE";
+    other.address = "1.1.1.1";
+    dashboard.setActivity({rows.back(), other});
+    require(details->toPlainText().contains("several IPs"), "Hostname case hid an address change");
+    tree->clearSelection();
+    require(!draft->isEnabled() && !rule->isVisible(), "Deselection kept a stale connection actionable");
+    dashboard.setActivity(rows);
+    require(tree->selectedItems().empty() && !draft->isEnabled(), "A refresh restored a cleared selection");
+    dashboard.setRules({});
+    dashboard.setActivity({});
+    dashboard.openMonitor();
+}
+
+void exerciseLiveRefresh()
+{
+    Dashboard dashboard([] {}, [] {}, [] {}, [](bool) {}, [](auto, auto) { return true; });
+    dashboard.show();
+    auto* tree = dashboard.findChild<QTreeWidget*>("monitorConnections");
+    auto* log = dashboard.findChild<QPushButton*>("monitorLog");
+    auto* period = dashboard.findChild<QComboBox*>("monitorPeriod");
+    auto* trend = dashboard.findChild<QWidget*>("monitorTimeline");
+    auto* groups = dashboard.findChild<QTreeWidget*>("activityGroups");
+    auto* hosts = dashboard.findChild<QComboBox*>("activityHostFilter");
+    auto* table = hosts->parentWidget()->findChild<QTableWidget*>();
+    const auto now = QDateTime::currentMSecsSinceEpoch() * 1'000'000LL;
+    ActivityRow first {1, now - 61'000'000'000LL, "/bin/app", "8.8.8.8", "one.example",
+                       "tcp", "allow", 443, 1000, "/bin/app"};
+    auto second = first;
+    second.id = 2;
+    second.unixNano = now - 10'000'000'000LL;
+    second.action = "deny";
+    auto future = first;
+    future.id = 3;
+    future.unixNano = now + 60'000'000'000LL;
+    dashboard.setActivity({first, second, future});
+    QApplication::processEvents();
+    require(trend->accessibleDescription().startsWith("Showing 2 observations"),
+            "The monitor chart included a future observation");
+    period->setCurrentText("Last hour");
+    require(trend->accessibleDescription().contains("Peak 2 per interval"),
+            "A rolling chart shrank its axis to the times of the events");
+    period->setCurrentIndex(0);
+    const QPoint point(1, 10);
+    QMouseEvent press(QEvent::MouseButtonPress, point, trend->mapToGlobal(point),
+                      Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(trend, &press);
+    dashboard.openRules();
+    dashboard.setActivity({});
+    dashboard.openMonitor();
+    require(!trend->isVisible() && trend->accessibleDescription().isEmpty(),
+            "Switching views during a drag froze the timeline");
+
+    dashboard.setActivity({first});
+    tree->setCurrentItem(tree->topLevelItem(0)->child(0));
+    QApplication::processEvents();
+    const auto center = log->rect().center();
+    QMouseEvent down(QEvent::MouseButtonPress, center, log->mapToGlobal(center),
+                     Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(log, &down);
+    require(log->isDown(), "Event log did not receive the press");
+    dashboard.setActivity({first, second});
+    QMouseEvent up(QEvent::MouseButtonRelease, center, log->mapToGlobal(center),
+                   Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(log, &up);
+    require(table->isVisible() && table->currentRow() == 0 && cell(*table, 0, 5) == "allow",
+            "A new decision redirected the held Event log action to another event");
+
+    std::vector<ActivityRow> rows {first};
+    for (unsigned i = 2; i < 80; ++i) {
+        auto row = first;
+        row.id = i;
+        row.executableKey = row.executable = "/bin/client" + std::to_string(i);
+        row.host = "client" + std::to_string(i) + ".example";
+        rows.push_back(row);
+    }
+    dashboard.setActivity(rows);
+    QApplication::processEvents();
+    auto* bar = groups->verticalScrollBar();
+    bar->setValue(30);
+    dashboard.setActivity(rows);
+    QApplication::processEvents();
+    require(bar->value() == 30, "Refreshing the event log jumped back to the selected group");
+    auto* app = groups->topLevelItem(1);
+    app->setExpanded(true);
+    groups->setCurrentItem(app->child(0));
+    groups->clearSelection();
+    require(groups->currentItem()->isSelected(), "An active event filter lost its highlight");
+    app->setExpanded(false);
+    dashboard.setActivity(rows);
+    QApplication::processEvents();
+    require(!groups->topLevelItem(1)->isExpanded() && table->rowCount() == 1,
+            "Refreshing the event log reopened a collapsed application or changed its filter");
+    hosts->showPopup();
+    QApplication::processEvents();
+    hosts->view()->setCurrentIndex(hosts->model()->index(hosts->findText("client3.example"), 0));
+    rows.erase(rows.begin() + 1);
+    dashboard.setActivity(rows);
+    require(hosts->view()->currentIndex().data() == "client3.example" && hosts->currentIndex() == 0,
+            "Refreshing reported hosts changed the highlighted or applied host");
+    hosts->hidePopup();
+    QApplication::processEvents();
+    require(hosts->findText("client2.example") < 0 && hosts->currentIndex() == 0,
+            "Closed hostname filter did not catch up with the current observations");
+
+    dashboard.openMonitor();
+    dashboard.setActivity({first, second});
+    QApplication::processEvents();
+    // Closing a dashboard mid-drag must not refresh already destroyed activity data.
+    QApplication::sendEvent(trend, &press);
+}
+
+void exerciseCompactMonitor()
+{
+    Dashboard dashboard([] {}, [] {}, [] {}, [](bool) {}, [](auto, auto) { return true; });
+    auto font = dashboard.font();
+    font.setPointSize(16);
+    dashboard.setFont(font);
+    dashboard.setPendingCount(4);
+    dashboard.setStatus("OpenSnitch 1.8.0 connected | Application filtering status unknown | Rule list limited to 1000");
+    dashboard.setActivity({{1, 1000, "/bin/client", "8.8.8.8", "one.example", "tcp", "allow", 443, 1000, "/bin/client"}});
+    dashboard.resize(960, 600);
+    dashboard.show();
+    dashboard.findChild<QPushButton*>("showMap")->click();
+    QApplication::processEvents();
+    auto* map = dashboard.findChild<CountryMap*>();
+    auto* credit = dashboard.findChild<QLabel*>("mapCredit");
+    auto* tree = dashboard.findChild<QTreeWidget*>("monitorConnections");
+    require(dashboard.minimumSizeHint().width() <= 960 && dashboard.minimumSizeHint().height() <= 600,
+            "Hidden pages forced the monitor beyond the compact window size");
+    require(map && credit && tree && map->isVisible() && credit->isVisible() &&
+                map->geometry().bottom() < credit->geometry().top() &&
+                credit->geometry().bottom() < tree->geometry().top(),
+            "The country map, attribution and event list overlap at large font sizes");
+}
+
+void checkJsonPicker(QFileDialog& dialog)
+{
+    const auto original = dialog.directory();
+    QTemporaryDir directory;
+    require(directory.isValid() && QDir(directory.path()).mkdir("folder"), "Could not create picker directory");
+    const auto longName = QString(200, 'a') + ".json";
+    for (const auto& name : QStringList{longName, "upper.JSON", "other.json.bak", QString(74, 'a') + ".log"}) {
+        QFile file(directory.filePath(name));
+        require(file.open(QIODevice::NewOnly | QIODevice::WriteOnly), "Could not create picker fixture");
+    }
+
+    auto* files = dialog.findChild<QFileSystemModel*>();
+    require(files && dialog.defaultSuffix() == "json" && dialog.selectedNameFilter() == "JSON files (*.json)",
+            "Expected the JSON export picker");
+    bool loaded = false;
+    QObject receiver;
+    QObject::connect(files, &QFileSystemModel::directoryLoaded, &receiver, [&](const QString& path) {
+        if (path == directory.path()) loaded = true;
+    });
+    dialog.setDirectory(directory.path());
+    // Loading and sorting are asynchronous. Reacquire the index after each layout change.
+    QElapsedTimer timeout;
+    timeout.start();
+    QStringList visible;
+    while (timeout.elapsed() < 3000) {
+        QCoreApplication::processEvents();
+        const auto root = files->index(directory.path());
+        auto* proxy = dialog.proxyModel();
+        const auto folder = proxy ? proxy->mapFromSource(root) : root;
+        visible.clear();
+        if (loaded && folder.isValid()) {
+            for (int i = 0; i < folder.model()->rowCount(folder); ++i) {
+                visible.append(folder.model()->index(i, 0, folder).data().toString());
+            }
+            if (visible.size() == 3 && visible.first() == "folder") break;
+        }
+        QThread::msleep(1);
+    }
+    require(loaded, "The JSON picker did not finish loading its directory");
+    require(visible.size() == 3 && visible.first() == "folder" && visible.contains(longName) &&
+                visible.contains("upper.JSON"), "JSON filtering hid a folder or included unrelated files");
+    require(files->nameFilters().isEmpty(), "Export picker still runs Qt wildcard matching on every filename");
+    dialog.setDirectory(directory.filePath("folder"));
+    require(dialog.directory().absolutePath() == directory.filePath("folder"), "Could not enter an export folder");
+    dialog.setDirectory(original);
 }
 
 void exercise(Dashboard& dashboard, const int& clearRequests)
@@ -220,7 +615,9 @@ void exercise(Dashboard& dashboard, const int& clearRequests)
         dialog->selectFile("observed.json");
         return dialog;
     };
-    chooseExport()->reject();
+    auto* cancelled = chooseExport();
+    checkJsonPicker(*cancelled);
+    cancelled->reject();
     QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     require(!exported.exists(), "Cancelling the file chooser wrote an export");
 
@@ -593,8 +990,17 @@ void exerciseActivityScopeMenu(Dashboard& dashboard)
         }
         throw std::runtime_error("Expected a row scoping action");
     };
-    require(!requestMenu(QContextMenuEvent::Mouse, QPoint(3, activity->viewport()->height() - 3)),
+    // Leave room below all five rows even with a taller desktop font or styled toolbar.
+    const auto originalSize = dashboard.size();
+    const int extra = activity->verticalHeader()->length() + activity->rowHeight(0) - activity->viewport()->height();
+    if (extra > 0) {
+        dashboard.resize(dashboard.width(), dashboard.height() + extra);
+    }
+    const QPoint below(3, activity->viewport()->height() - 3);
+    require(!activity->indexAt(below).isValid(), "Expected an empty area below the observations");
+    require(!requestMenu(QContextMenuEvent::Mouse, below),
             "Clicking below the observations opened a row menu");
+    dashboard.resize(originalSize);
     activity->setCurrentCell(2, 0);
     auto* menu = openMenu(0, QContextMenuEvent::Mouse);
     require(activity->currentRow() == 0, "The row menu targeted the previous selection");
@@ -607,7 +1013,8 @@ void exerciseActivityScopeMenu(Dashboard& dashboard)
         return field->text();
     };
     require(prefilled("ruleDraftExecutable") == "/app" && prefilled("ruleDraftUid") == "1000" &&
-                prefilled("ruleDraftAddress") == "192.0.2.1" && prefilled("ruleDraftPort") == "443",
+                prefilled("ruleDraftAddress") == "192.0.2.1" && prefilled("ruleDraftPort") == "443" &&
+                prefilled("ruleDraftHost") == "target.example",
             "The draft editor used another observation's executable or destination");
     draft->reject();
     menu = openMenu(0, QContextMenuEvent::Mouse);
@@ -677,6 +1084,31 @@ void exerciseRuleDraft(Dashboard& dashboard)
     fill("ruleDraftUid", "1000");
     fill("ruleDraftAddress", "192.0.2.4");
     fill("ruleDraftPort", "443");
+    auto* scope = editor->findChild<QComboBox*>("ruleDraftScope");
+    auto* protocol = editor->findChild<QComboBox*>("ruleDraftProtocol");
+    auto* address = editor->findChild<QLineEdit*>("ruleDraftAddress");
+    auto* host = editor->findChild<QLineEdit*>("ruleDraftHost");
+    auto* port = editor->findChild<QLineEdit*>("ruleDraftPort");
+    require(scope && scope->count() == 5 && scope->currentIndex() == 0 && protocol && address &&
+                address->isVisible() && host && !host->isVisible() && port && port->isEnabled(),
+            "Drafts must default to the exact IP, protocol and port");
+    scope->setCurrentIndex(1);
+    require(!address->isVisible() && host->isVisible() && protocol->isEnabled() && port->isEnabled(),
+            "The hostname scope must replace only the address field");
+    host->setText("*.example.org");
+    saveDraft->click();
+    require(error->text().contains("hostname") && !editor->findChild<QFileDialog*>(),
+            "A wildcard hostname was accepted as an exact name");
+    scope->setCurrentIndex(2);
+    require(!host->isVisible() && !address->isVisible() && protocol->isEnabled() && port->isEnabled(),
+            "A protocol and port draft must omit the destination");
+    scope->setCurrentIndex(3);
+    require(protocol->isEnabled() && !port->isEnabled(), "A protocol draft must omit the port");
+    scope->setCurrentIndex(4);
+    require(!protocol->isEnabled() && !port->isEnabled(), "An app draft must omit the protocol and port");
+    scope->setCurrentIndex(0);
+    require(address->isVisible() && address->text() == "192.0.2.4" && protocol->isEnabled() && port->isEnabled(),
+            "Returning to the exact scope lost the original destination");
     saveDraft->click();
     auto* chooser = editor->findChild<QFileDialog*>("ruleDraftExportDialog");
     require(error->text().isEmpty() && chooser && chooser->isVisible(),
@@ -687,6 +1119,9 @@ void exerciseRuleDraft(Dashboard& dashboard)
     QFile exported(directory.filePath("draft.json"));
     chooser->setDirectory(directory.path());
     chooser->selectFile("draft.json");
+    checkJsonPicker(*chooser);
+    require(chooser->selectedFiles() == QStringList{exported.fileName()},
+            "Directory navigation changed the chosen draft name");
     require(!exported.exists(), "A draft was written before accepting the export");
     auto* actions = chooser->findChild<QDialogButtonBox*>();
     auto* confirm = actions ? actions->button(QDialogButtonBox::Save) : nullptr;
@@ -1226,6 +1661,102 @@ void exerciseActivityDetails(Dashboard& dashboard)
     toggle->click();
 }
 
+void exerciseRuleControls(Dashboard& dashboard)
+{
+    auto* tabs = dashboard.findChild<QTabWidget*>();
+    tabs->setCurrentIndex(tabIndex(*tabs, "&Rules"));
+    auto* rules = tabs->currentWidget()->findChild<QTableWidget*>();
+    auto* toggle = dashboard.findChild<QPushButton*>("toggleRule");
+    auto* pause = dashboard.findChild<QAction*>("pauseFiltering");
+    auto* resume = dashboard.findChild<QAction*>("resumeFiltering");
+    require(rules && toggle && pause && resume && !pause->isEnabled() && !resume->isEnabled() &&
+                !toggle->isEnabled(), "Disconnected dashboard offered rule controls");
+    int sent = 0;
+    std::optional<std::uint64_t> target;
+    bool enabled = false;
+    const auto connection = QObject::connect(&dashboard, &Dashboard::controlRequested,
+        [&](std::uint64_t session, std::optional<std::uint64_t> id, bool enable) {
+            require(session == 7, "Sent a change to the wrong session");
+            ++sent;
+            target = id;
+            enabled = enable;
+        });
+    const auto confirm = [&] {
+        auto* box = dashboard.findChild<QMessageBox*>();
+        require(box && box->isVisible() && box->defaultButton() == box->button(QMessageBox::Cancel),
+                "Changes must default to cancellation");
+        return box;
+    };
+    const auto confirmDismissed = [](const QPointer<QMessageBox>& box, const char* message) {
+        require(box && !box->isVisible() && box->result() == QDialog::Rejected, message);
+        // A button event already queued when the dialog closed must not send a command.
+        box->button(QMessageBox::Yes)->click();
+        QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    };
+    RuleRow row {"<app>", "deny", "always", "process.path simple /test", "Enabled at connection", 21};
+    row.details = "process.path simple /opt/" + std::string(4000, 'w') + "/client";
+    row.controllableEnabled = true;
+    dashboard.setRules({row});
+    rules->setCurrentCell(0, 0);
+    dashboard.setControls({7, Interception::Unavailable});
+    require(toggle->isEnabled() && toggle->text() == "Disable rule..." && !pause->isEnabled() &&
+                !resume->isEnabled(), "Legacy connection must only offer individual rule changes");
+    const auto confirmToggle = [&](QDialogButtonBox::StandardButton button) {
+        toggle->click();
+        QApplication::processEvents();
+        auto* dialog = dashboard.findChild<QDialog*>("ruleConfirmation");
+        require(dialog && dialog->isVisible(), "Missing rule confirmation");
+        auto* details = dialog->findChild<QPlainTextEdit*>();
+        auto* buttons = dialog->findChild<QDialogButtonBox*>();
+        require(buttons && buttons->button(QDialogButtonBox::Cancel)->isDefault() &&
+                    !buttons->button(QDialogButtonBox::Save)->autoDefault(),
+                "Rule changes must default to cancellation");
+        require(details && details->isReadOnly() && details->toPlainText().contains("<app>") &&
+                    details->toPlainText().endsWith(QString::fromStdString(row.details)) &&
+                    !details->horizontalScrollBar()->isVisible() && details->verticalScrollBar()->maximum() > 0,
+                "The confirmation must preserve and wrap the complete plain-text rule");
+        buttons->button(button)->click();
+        QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    };
+    confirmToggle(QDialogButtonBox::Cancel);
+    require(!sent, "Cancel sent a rule change");
+    confirmToggle(QDialogButtonBox::Save);
+    require(sent == 1 && target == 21 && !enabled, "Expected a confirmed disable for the selected rule");
+    dashboard.setControls({7, Interception::Unknown, true});
+    require(!toggle->isEnabled() && !pause->isEnabled() && !resume->isEnabled(), "Overlapping controls enabled");
+    row.controllableEnabled = false;
+    dashboard.setRules({row});
+    dashboard.setControls({7, Interception::Unknown});
+    require(toggle->text() == "Enable rule..." && pause->isEnabled() && resume->isEnabled(),
+            "Expected explicit interception choices when the state is unknown");
+    pause->trigger();
+    const QPointer<QMessageBox> pendingConfirmation = confirm();
+    dashboard.setPendingCount(2);
+    require(!toggle->isEnabled() && !pause->isEnabled() && !resume->isEnabled(),
+            "A pending decision left enforcement controls enabled");
+    confirmDismissed(pendingConfirmation, "A pending decision did not dismiss the confirmation");
+    require(sent == 1, "A pending decision did not block a previously opened confirmation");
+    dashboard.setPendingCount(0);
+    require(toggle->isEnabled() && pause->isEnabled() && resume->isEnabled(),
+            "Finishing the queue failed to restore available controls");
+    pause->trigger();
+    confirm()->button(QMessageBox::Yes)->click();
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    require(sent == 2 && !target && !enabled, "Global pause targeted an individual rule");
+    dashboard.setControls({7, Interception::Paused});
+    require(!pause->isEnabled() && resume->isEnabled(), "Paused state offered a duplicate pause");
+    resume->trigger();
+    const QPointer<QMessageBox> staleConfirmation = confirm();
+    dashboard.setControls({8, Interception::Unknown});
+    confirmDismissed(staleConfirmation, "Changing daemon sessions did not dismiss the confirmation");
+    require(sent == 2, "A stale confirmation crossed daemon sessions");
+    dashboard.setRules({row}, true);
+    require(!toggle->isEnabled(), "An incomplete inventory allowed rule changes");
+    dashboard.setRules({});
+    dashboard.setControls({});
+    QObject::disconnect(connection);
+}
+
 void exerciseRuleSearch(Dashboard& dashboard)
 {
     auto* tabs = dashboard.findChild<QTabWidget*>();
@@ -1233,6 +1764,8 @@ void exerciseRuleSearch(Dashboard& dashboard)
     tabs->setCurrentIndex(tabIndex(*tabs, "&Rules"));
     auto* page = tabs->currentWidget();
     auto* search = page->findChild<QLineEdit*>("ruleSearch");
+    auto* categories = page->findChild<QTreeWidget*>("ruleCategories");
+    auto* summary = page->findChild<QLabel*>("ruleSummary");
     auto* lists = page->findChild<QCheckBox*>();
     auto* results = page->findChild<QLabel*>("ruleResults");
     auto* rules = page->findChild<QTableWidget*>();
@@ -1241,10 +1774,13 @@ void exerciseRuleSearch(Dashboard& dashboard)
     require(search && lists && results && rules && details && splitter && splitter->orientation() == Qt::Vertical,
             "Expected Rules search controls and a resizable details pane");
 
-    const RuleRow ordinary {"shared name", "allow", "always", "process.path simple /usr/bin/example",
-                            "Enabled at connection", 11, false,
-                            "Priority rule setting off\nConnection logging on\n\n"
-                            "Reported conditions\nprocess.path simple /usr/bin/example\n"};
+    require(categories && categories->topLevelItemCount() == 7 && summary && summary->textFormat() == Qt::PlainText,
+            "Expected category filters and a safe rule summary");
+    RuleRow ordinary {"shared name", "allow", "always", "process.path simple /usr/bin/example",
+                      "Enabled at connection", 11, false,
+                      "Priority rule setting off\nConnection logging on\n\n"
+                      "Reported conditions\nprocess.path simple /usr/bin/example\n"};
+    ordinary.summary = "example to any destination over any protocol";
     const RuleRow list {"shared name", "deny", "until restart", "lists.ips lists /synthetic/list",
                         "Disabled at connection", 12, true,
                         "Priority rule setting on\nConnection logging off\n\n"
@@ -1263,6 +1799,39 @@ void exerciseRuleSearch(Dashboard& dashboard)
     require(rules->item(2, 0)->isSelected() &&
                 details->toPlainText() == QString::fromStdString(list.details),
             "Refreshing rules selected a duplicate name instead of the original rule");
+
+    const auto category = [&](const QString& name, const QString& count) {
+        const auto entries = categories->findItems(name, Qt::MatchExactly);
+        require(entries.size() == 1 && entries.front()->text(1) == count, "Wrong rule category or count");
+        categories->setCurrentItem(entries.front());
+    };
+    category("Enabled", "1");
+    categories->clearSelection();
+    require(categories->currentItem() && categories->currentItem()->isSelected() &&
+                categories->currentItem()->text(0) == "Enabled",
+            "The active rule category lost its highlight");
+    require(rules->isRowHidden(0) && !rules->isRowHidden(1) && rules->isRowHidden(2) &&
+                details->toPlainText().isEmpty() && summary->isHidden(),
+            "Filtering out a rule must clear its inspector and omit unconfirmed states");
+    rules->setCurrentCell(1, 0);
+    require(summary->isVisible() && summary->text().contains("example to any destination") &&
+                details->toPlainText() == QString::fromStdString(ordinary.details),
+            "A readable summary must preserve the exact conditions in the inspector");
+    search->setText("any destination");
+    category("Deny", "0");
+    require(results->text() == "Showing 0 of 3 rules", "Search did not intersect the verdict filter");
+    category("Allow", "1");
+    require(!rules->isRowHidden(1), "Human-readable scope was not searchable");
+    search->setText("/usr/bin/example");
+    require(!rules->isRowHidden(1), "Summarizing a rule hid the full path from search");
+    search->clear();
+    category("Temporary", "1");
+    require(!rules->isRowHidden(2), "Until restart must be a temporary rule");
+    category("Permanent", "2");
+    require(!rules->isRowHidden(0) && !rules->isRowHidden(1), "Permanent scope missed a rule");
+    category("Disabled", "1");
+    require(!rules->isRowHidden(2), "Disabled scope missed a disabled rule");
+    category("All rules", "3");
 
     search->setText("  SyNtHeTiC/LIST  ");
     require(rules->isRowHidden(0) && rules->isRowHidden(1) && !rules->isRowHidden(2) &&
@@ -1289,6 +1858,29 @@ void exerciseRuleSearch(Dashboard& dashboard)
     dashboard.setRules({});
     require(rules->rowCount() == 0 && results->text() == "Showing 0 of 0 rules" && details->toPlainText().isEmpty(),
             "Clearing the report left stale rule rows or details");
+
+    lists->setChecked(false);
+    auto* title = page->findChild<QLabel*>("ruleTitle");
+    const auto host = std::string(60, 'w') + "." + std::string(60, 'w') + ".example.org";
+    ordinary.name = "<rule>" + host;
+    ordinary.summary = "example to " + host + " over TCP port 443";
+    ordinary.match = ordinary.details = "dest.host simple " + host;
+    dashboard.setRules({ordinary});
+    rules->setCurrentCell(0, 0);
+    QApplication::processEvents();
+    require(title && title->accessibleName() == QString::fromStdString(ordinary.name) &&
+                title->toolTip().contains("&lt;rule&gt;") &&
+                summary->accessibleName().contains(QString::fromStdString(ordinary.summary)) &&
+                details->toPlainText() == QString::fromStdString(ordinary.details),
+            "Long rules must keep their full plain-text names and conditions available");
+    for (auto* label : {title, summary}) {
+        require(label->text().contains(QChar(0x2026)), "Long rule text needs a visible ellipsis");
+        for (const auto& line : label->text().split('\n')) {
+            require(label->fontMetrics().horizontalAdvance(line) <= label->contentsRect().width(),
+                    "Rule text overflows the inspector");
+        }
+    }
+    dashboard.setRules({});
 }
 
 void exerciseListSources(Dashboard& dashboard)
@@ -1503,6 +2095,9 @@ void exerciseAlertFilters(Dashboard& dashboard)
 
 int main(int argc, char* argv[])
 {
+    QTemporaryDir config;
+    require(config.isValid(), "Could not isolate test preferences");
+    qputenv("XDG_CONFIG_HOME", config.path().toUtf8());
     QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication app(argc, argv);
     int clearRequests = 0;
@@ -1516,6 +2111,8 @@ int main(int argc, char* argv[])
                         });
     dashboard.show();
     try {
+        exerciseThemePreferences(dashboard);
+        exerciseMonitor(dashboard);
         exercise(dashboard, clearRequests);
         exerciseDestinations(dashboard);
         exerciseActivityGroups(dashboard);
@@ -1530,11 +2127,14 @@ int main(int argc, char* argv[])
         exerciseSystemFirewall(dashboard);
         exerciseActivityNotes(dashboard, noteEdits);
         exerciseActivityDetails(dashboard);
+        exerciseRuleControls(dashboard);
         exerciseRuleSearch(dashboard);
         exerciseListSources(dashboard);
         exerciseReportedRuleNavigation(dashboard);
         exerciseRuleDraft(dashboard);
         exerciseAlertFilters(dashboard);
+        exerciseCompactMonitor();
+        exerciseLiveRefresh();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

@@ -3,7 +3,7 @@ project(shoof LANGUAGES CXX)
 
 option(SHOOF_NOBLE_DEB "Build an Ubuntu 24.04 amd64 DEB" OFF)
 option(SHOOF_FEDORA_RPM "Build a Fedora 44 x86_64 RPM" OFF)
-set(SHOOF_PACKAGE_VERSION "0.1.4" CACHE STRING "Version for native packages")
+set(SHOOF_PACKAGE_VERSION "0.1.5" CACHE STRING "Version for native packages")
 if(SHOOF_NOBLE_DEB AND SHOOF_FEDORA_RPM)
     message(FATAL_ERROR "Select one package format per build")
 endif()
@@ -87,10 +87,13 @@ target_compile_options(shoof_history PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(shoof_history PUBLIC Qt6::Core PRIVATE SQLite::SQLite3)
 
 set(shoof_dashboard_sources
-    src/dashboard.cpp src/activity_export_file.cpp src/rule_draft.cpp src/blocklist_draft.cpp)
-add_executable(shoof src/main.cpp src/appearance.cpp src/connection_prompt.cpp src/local_socket.cpp src/prompt_notification.cpp
+    data/icons.qrc
+    src/network_monitor.cpp src/bandwidth_meter.cpp src/country_map.cpp third_party/geography/geography.qrc
+    src/dashboard.cpp src/appearance.cpp src/theme_preferences.cpp
+    src/activity_export_file.cpp src/rule_draft.cpp src/blocklist_draft.cpp)
+add_executable(shoof src/main.cpp src/connection_prompt.cpp src/local_socket.cpp src/prompt_notification.cpp
     src/prompt_notification.h ${shoof_dashboard_sources})
-set_target_properties(shoof PROPERTIES AUTOMOC ON)
+set_target_properties(shoof PROPERTIES AUTOMOC ON AUTORCC ON)
 target_compile_features(shoof PRIVATE cxx_std_20)
 target_compile_definitions(shoof PRIVATE SHOOF_VERSION="${SHOOF_PACKAGE_VERSION}")
 target_compile_options(shoof PRIVATE -Wall -Wextra -Wpedantic)
@@ -109,10 +112,19 @@ if(BUILD_TESTING)
     add_test(NAME connection_prompt COMMAND connection_prompt_test)
     set_tests_properties(connection_prompt PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 10)
 
+    add_executable(bandwidth_meter_test tests/bandwidth_meter_test.cpp src/bandwidth_meter.cpp)
+    set_target_properties(bandwidth_meter_test PROPERTIES AUTOMOC ON)
+    target_include_directories(bandwidth_meter_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_features(bandwidth_meter_test PRIVATE cxx_std_20)
+    target_link_libraries(bandwidth_meter_test PRIVATE Qt6::Widgets)
+    add_test(NAME bandwidth_meter COMMAND bandwidth_meter_test)
+    set_tests_properties(bandwidth_meter PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 10)
+
     add_executable(dashboard_test tests/dashboard_test.cpp ${shoof_dashboard_sources})
+    set_target_properties(dashboard_test PROPERTIES AUTOMOC ON AUTORCC ON)
     target_include_directories(dashboard_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_features(dashboard_test PRIVATE cxx_std_20)
-    target_link_libraries(dashboard_test PRIVATE Qt6::Widgets)
+    target_link_libraries(dashboard_test PRIVATE Qt6::Widgets Qt6::DBus)
     add_test(NAME dashboard COMMAND dashboard_test)
     set_tests_properties(dashboard PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 10)
 
@@ -152,7 +164,9 @@ include(GNUInstallDirs)
 install(TARGETS shoof RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 install(PROGRAMS packaging/shoof-verify-daemon DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}")
 install(FILES data/shoof.desktop DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
-install(FILES LICENSE third_party/opensnitch/README.md
+install(FILES data/shoof.svg DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps")
+install(FILES data/shoof.png DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/128x128/apps")
+install(FILES LICENSE third_party/opensnitch/README.md third_party/geography/NOTICE.md
     DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/shoof")
 
 if(SHOOF_NOBLE_DEB)
