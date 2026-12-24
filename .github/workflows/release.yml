@@ -49,7 +49,7 @@ jobs:
           fi
           tag_pattern='^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)(-rc[.][1-9][0-9]*)?$'
           if [[ ! "$GITHUB_REF_NAME" =~ $tag_pattern ]]; then
-            echo 'Release tags must look like v0.1.0 or v0.1.0-rc.4.' >&2
+            echo 'Release tags must look like v0.1.1 or v0.1.1-rc.2.' >&2
             exit 1
           fi
           version=${GITHUB_REF_NAME#v}
@@ -153,7 +153,7 @@ jobs:
         run: |
           commit=$(git rev-parse HEAD)
           printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
-          for file in LICENSE third_party/opensnitch/ui.proto third_party/opensnitch/README.md \
+          for file in LICENSE third_party/opensnitch/ui.proto third_party/opensnitch/noble/ui.proto third_party/opensnitch/README.md \
             packaging/install-shoof packaging/install_shoof_fedora.py packaging/generate_install_shoof_fedora.py \
             packaging/shoof-verify-daemon; do
             git cat-file -e "$commit:$file"

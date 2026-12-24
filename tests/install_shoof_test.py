@@ -2,6 +2,7 @@ import importlib.machinery
 import importlib.util
 import os
 from pathlib import Path
+import stat
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -63,8 +64,43 @@ class InstallerTest(unittest.TestCase):
               patch.object(installer.Path, "read_bytes", return_value=b"/usr/bin/opensnitchd\0"),
               patch.object(installer.os, "readlink", return_value="/usr/bin/opensnitchd"),
               patch.object(installer, "read_regular", return_value=(b"[Service]\n", object()))):
-            with self.assertRaisesRegex(installer.InstallError, "does not match the upstream DEB"):
+            with self.assertRaisesRegex(installer.InstallError, "does not match the stock DEB"):
                 installer.stock_daemon(self.uid)
+
+    def test_deb_daemon_requires_the_matching_package_unit_and_arguments(self):
+        fragment = "/usr/lib/systemd/system/opensnitch.service"
+        legacy = "installed 1.5.8.1-1ubuntu0.24.04.3"
+        upstream17 = "installed 1.7.2-1"
+        modern = "installed 1.8.0-1"
+        legacy_argv = b"/usr/bin/opensnitchd\0-rules-path\0/etc/opensnitchd/rules\0"
+        modern_argv = b"/usr/bin/opensnitchd\0"
+        legacy_digest = "aae4b83c16109c71cd406155a9237d61886229475e6b5f670783711f411d35de"
+        upstream17_digest = "3b48476d419386c91c39cb0b80ba67c1a55a16f11adf7efa42fcfdf92d6e3c7d"
+        modern_digest = "5cd79282801184b6ca478249d421dc23536f6c87fcd4f5ea0fc5546bf03e17b0"
+        cases = [
+            (legacy, legacy_argv, legacy_digest, None),
+            (legacy, modern_argv, legacy_digest, "custom service arguments"),
+            (legacy, legacy_argv, modern_digest, "does not match the stock DEB"),
+            (upstream17, legacy_argv, upstream17_digest, None),
+            (upstream17, legacy_argv, legacy_digest, "does not match the stock DEB"),
+            (upstream17, modern_argv, upstream17_digest, "custom service arguments"),
+            (modern, legacy_argv, modern_digest, "custom service arguments"),
+            (modern, modern_argv, legacy_digest, "does not match the stock DEB"),
+            ("installed 1.5.8.1-1ubuntu0.24.04.2", legacy_argv, legacy_digest, "Automatic setup requires"),
+        ]
+        for package, argv, digest, error in cases:
+            with (self.subTest(package=package, argv=argv, error=error),
+                  patch.object(installer, "query", side_effect=[package, "123", fragment, ""]),
+                  patch.object(installer.Path, "stat", return_value=SimpleNamespace(st_uid=0)),
+                  patch.object(installer.Path, "read_bytes", return_value=argv),
+                  patch.object(installer.os, "readlink", return_value="/usr/bin/opensnitchd"),
+                  patch.object(installer, "read_regular", return_value=(b"[Service]\n", object())),
+                  patch.object(installer.hashlib, "sha256", return_value=SimpleNamespace(hexdigest=lambda: digest))):
+                if error is None:
+                    self.assertEqual(installer.stock_daemon(self.uid), "123")
+                else:
+                    with self.assertRaisesRegex(installer.InstallError, error):
+                        installer.stock_daemon(self.uid)
 
     def test_readiness_uses_exact_status(self):
         read_fd, write_fd = os.pipe()
@@ -210,6 +246,47 @@ class InstallerTest(unittest.TestCase):
             (proc / "stat").write_bytes(b"123 (daemon (test)) S 0\n")
             with self.assertRaisesRegex(ValueError, "Could not verify when OpenSnitch started"):
                 verifier.start_ticks(proc)
+
+    def test_identity_cleanup_requires_a_known_wire_version_and_same_uid(self):
+        for version, owner, allowed in (("1.5.8", 1000, True), ("1.7.2", 1000, True),
+                                        ("1.8.0", 1000, True), ("1.5.8", 1001, False),
+                                        ("1.7.2", 1001, False), ("1.8.0", 1001, False),
+                                        ("1.5.8.1", 1000, False)):
+            content = f"{version} {owner} 123 5678 00000000-0000-0000-0000-000000000001\n".encode("ascii")
+            with (self.subTest(version=version, owner=owner),
+                  patch.object(installer, "read_regular", return_value=(content, object())),
+                  patch.object(installer.Path, "unlink") as unlink,
+                  patch.object(installer, "sync_directory") as sync):
+                installer.clear_daemon_identity(self.uid)
+                self.assertEqual(unlink.call_count, int(allowed))
+                self.assertEqual(sync.call_count, int(allowed))
+
+    def test_verifier_replaces_known_wire_versions_only_for_the_same_uid(self):
+        for current, replacement, owner, allowed in (("1.8.0", "1.5.8", 1000, True),
+                                                       ("1.5.8", "1.7.2", 1000, True),
+                                                       ("1.7.2", "1.8.0", 1000, True),
+                                                       ("1.7.2", "1.8.0", 1001, False),
+                                                       ("1.5.8.1", "1.5.8", 1000, False)):
+            with self.subTest(current=current, replacement=replacement, owner=owner), tempfile.TemporaryDirectory() as directory:
+                identity = Path(directory) / "identity"
+                content = f"{current} {owner} 123 4567 00000000-0000-0000-0000-000000000001\n".encode("ascii")
+                identity.write_bytes(content)
+                parent_info = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
+                identity_info = SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_uid=0,
+                                                st_nlink=1, st_size=len(content))
+                with (patch.object(verifier, "IDENTITY", identity),
+                      patch.object(verifier.Path, "lstat", return_value=parent_info),
+                      patch.object(verifier.os, "fstat", return_value=identity_info)):
+                    if allowed:
+                        verifier.publish(self.uid, 234, replacement, 5678)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "existing OpenSnitch identity"):
+                            verifier.publish(self.uid, 234, replacement, 5678)
+                if allowed:
+                    self.assertTrue(identity.read_bytes().startswith(f"{replacement} {self.uid} 234 5678 ".encode("ascii")))
+                    self.assertEqual(stat.S_IMODE(identity.stat().st_mode), 0o644)
+                else:
+                    self.assertEqual(identity.read_bytes(), content)
 
     def test_restart_verification_uses_the_stock_main_pid_and_keeps_exec_start(self):
         self.assertEqual(installer.start_verifier(self.uid),

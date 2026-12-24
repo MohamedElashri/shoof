@@ -1,5 +1,9 @@
+#include "legacy_ui_service.h"
 #include "ui_service.h"
 
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QScopeGuard>
 #include <QString>
 #include <grpcpp/server_builder.h>
@@ -891,11 +895,127 @@ void exerciseDelayedStartupVerification(UiService& service, protocol::UI::Stub& 
             "A stock startup request did not survive the verification window");
 }
 
+void exerciseUbuntuDaemonProtocol()
+{
+    UiService::RuleRequests requests;
+    UiService service(requests, true, false, DaemonVersion::Ubuntu15);
+    LegacyUiService legacy(service);
+    grpc::ServerBuilder builder;
+    builder.RegisterService(&legacy);
+    auto server = builder.BuildAndStart();
+    require(server != nullptr, "Could not start the legacy RPC service");
+    const auto shutdown = qScopeGuard([&] {
+        service.stop();
+        server->Shutdown(std::chrono::system_clock::now());
+    });
+    auto stub = shoof_legacy::UI::NewStub(server->InProcessChannel({}));
+    require(std::string_view(shoof_legacy::UI::service_full_name()) == "protocol.UI",
+            "The Ubuntu daemon RPC name changed");
+
+    shoof_legacy::ClientConfig config;
+    config.set_id(92);
+    config.set_isfirewallrunning(true);
+    auto* inventoryRule = config.add_rules();
+    inventoryRule->set_name("existing-compound");
+    inventoryRule->set_action("deny");
+    auto* existingMatch = inventoryRule->mutable_operator_();
+    existingMatch->set_type("list");
+    existingMatch->set_operand("list");
+    existingMatch->set_data(
+        R"([{"type":"simple","operand":"dest.port","data":"8080"}])");
+    grpc::ClientContext subscription;
+    shoof_legacy::ClientConfig subscribed;
+    require(stub->Subscribe(&subscription, config, &subscribed).ok() &&
+                subscribed.id() == 92 && subscribed.config().empty(),
+            "Legacy subscription did not preserve the daemon configuration");
+    require(!service.state().ready, "Legacy version proof skipped the notification greeting");
+
+    grpc::ClientContext streamContext;
+    auto stream = stub->Notifications(&streamContext);
+    const auto closeStream = qScopeGuard([&] {
+        streamContext.TryCancel();
+        stream->Finish();
+    });
+    require(stream->Write(shoof_legacy::NotificationReply()), "Could not greet the legacy stream");
+
+    shoof_legacy::Connection connection;
+    connection.set_process_path("/usr/bin/example");
+    connection.set_process_id(12);
+    connection.set_user_id(1000);
+    connection.set_protocol("tcp");
+    connection.set_dst_ip("192.0.2.2");
+    connection.set_dst_port(8080);
+    const auto askLegacy = [&](shoof_legacy::Rule& reply) {
+        grpc::ClientContext context;
+        context.set_deadline(std::chrono::system_clock::now() + 3s);
+        return stub->AskRule(&context, connection, &reply);
+    };
+    const auto until = std::chrono::steady_clock::now() + 2s;
+    while (!service.state().ready && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(1ms);
+    }
+    require(service.state().ready, "Verified legacy startup waited for a heartbeat");
+    shoof_legacy::Rule once;
+    auto result = std::async(std::launch::async, [&] { return askLegacy(once); });
+    service.decide(waitForPrompt(service).id, Decision::Deny, Duration::Once);
+    require(result.get().ok() && once.action() == "deny" && once.duration() == "once" &&
+                once.operator_().operand() == "process.path",
+            "Legacy daemon could not apply the first one-time decision");
+
+    shoof_legacy::Rule timed;
+    result = std::async(std::launch::async, [&] { return askLegacy(timed); });
+    service.decide(waitForPrompt(service).id, Decision::Allow, Duration::FiveMinutes);
+    require(result.get().ok() && timed.action() == "allow" && timed.duration() == "5m" &&
+                timed.operator_().type() == "list" && timed.operator_().operand() == "list",
+            "Legacy temporary rule missed its wire action, lifetime or operator");
+    const auto conditions = QJsonDocument::fromJson(
+        QByteArray::fromStdString(timed.operator_().data())).array();
+    const std::array expected {
+        std::pair{"process.path", "/usr/bin/example"}, std::pair{"user.id", "1000"},
+        std::pair{"protocol", "tcp"}, std::pair{"dest.ip", "192.0.2.2"}, std::pair{"dest.port", "8080"},
+    };
+    require(conditions.size() == static_cast<qsizetype>(expected.size()),
+            "Legacy rule lost one or more matching predicates");
+    for (qsizetype i = 0; i < conditions.size(); ++i) {
+        const auto condition = conditions[i].toObject();
+        const auto& [operand, data] = expected[i];
+        require(condition.value("type").toString() == "simple" && condition.value("sensitive").toBool() &&
+                    condition.value("operand").toString() == operand && condition.value("data").toString() == data,
+                "Legacy compound serialization altered a matching predicate");
+    }
+    require(containsText(service.state().rules->front().match, "dest.port"),
+            "Legacy compound rules lost their visible conditions");
+
+    shoof_legacy::PingRequest ping;
+    ping.set_id(17);
+    auto* stats = ping.mutable_stats();
+    stats->set_daemon_version("1.5.8");
+    stats->set_connections(1);
+    auto* event = stats->add_events();
+    *event->mutable_connection() = connection;
+    *event->mutable_rule() = once;
+    grpc::ClientContext heartbeat;
+    shoof_legacy::PingReply pong;
+    require(stub->Ping(&heartbeat, ping, &pong).ok() && pong.id() == 17,
+            "The Ubuntu package's wire version was rejected");
+    const auto state = service.state();
+    require(state.activity && state.activity->size() == 1 && state.activity->front().action == "deny" &&
+                state.activity->front().ruleName == once.name() && state.counters &&
+                state.counters->connections == 1 && !state.systemFirewall,
+            "Legacy activity or counters lost fields or invented a firewall snapshot");
+
+    grpc::ClientContext incompatibleHeartbeat;
+    stats->set_daemon_version("1.8.0");
+    require(stub->Ping(&incompatibleHeartbeat, ping, &pong).error_code() == grpc::StatusCode::FAILED_PRECONDITION &&
+                !service.state().ready && askLegacy(once).error_code() == grpc::StatusCode::FAILED_PRECONDITION,
+            "A different daemon version retained the active legacy rule path");
+}
+
 template <typename Exercise>
 void withService(Exercise run, UiService::RuleRequests& requests, bool verifiedVersion = false,
-                 bool waitForStartupVersion = false)
+                 bool waitForStartupVersion = false, DaemonVersion version = DaemonVersion::Upstream18)
 {
-    UiService service(requests, verifiedVersion, waitForStartupVersion);
+    UiService service(requests, verifiedVersion, waitForStartupVersion, version);
     grpc::ServerBuilder builder;
     builder.RegisterService(&service);
     auto server = builder.BuildAndStart();
@@ -921,6 +1041,16 @@ void withService(Exercise run, bool verifiedVersion = false, bool waitForStartup
 int main()
 {
     try {
+        exerciseUbuntuDaemonProtocol();
+        UiService::RuleRequests upstream17Requests;
+        withService([](auto& service, auto& stub) {
+            protocol::PingRequest ping;
+            ping.mutable_stats()->set_daemon_version("1.7.2");
+            protocol::PingReply reply;
+            grpc::ClientContext heartbeat;
+            require(stub.Ping(&heartbeat, ping, &reply).ok() && !service.state().incompatible,
+                    "The verified 1.7.2 heartbeat was rejected");
+        }, upstream17Requests, true, false, DaemonVersion::Upstream17);
         std::array<uint64_t, 3> ruleIds {};
         uint64_t abandonedId = 0;
         UiService::RuleRequests requests;

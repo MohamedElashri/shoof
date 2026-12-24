@@ -1,6 +1,9 @@
 #pragma once
 
+#include "daemon_version.h"
+
 #include <filesystem>
+#include <optional>
 #include <sys/types.h>
 
 class FileDescriptor {
@@ -21,10 +24,11 @@ private:
 struct DaemonPeer {
     FileDescriptor socket;
     pid_t pid = 0;
-    bool versionVerified = false;
+    std::optional<DaemonVersion> verifiedVersion = std::nullopt;
 };
 
-bool daemonVersionIsVerified(pid_t pid);
+std::optional<DaemonVersion> verifiedDaemonVersion(pid_t pid);
+bool managedDaemonVerificationConfigured();
 
 class LocalSocket {
 public:

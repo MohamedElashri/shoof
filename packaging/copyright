@@ -12,6 +12,12 @@ License: GPL-3
 Comment:
  Unchanged schema from https://github.com/evilsocket/opensnitch/tree/v1.8.0
 
+Files: third_party/opensnitch/noble/ui.proto
+Copyright: OpenSnitch contributors
+License: GPL-3
+Comment:
+ Unchanged schema from https://launchpad.net/ubuntu/+source/opensnitch/1.5.8.1-1ubuntu0.24.04.3
+
 License: GPL-3+
  You may redistribute this software under the GNU General Public License,
  version 3 or (at your option) any later version.

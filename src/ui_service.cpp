@@ -1,5 +1,4 @@
 #include "ui_service.h"
-#include "daemon_version.h"
 
 #include <QDateTime>
 #include <QJsonDocument>
@@ -25,7 +24,6 @@ using namespace std::chrono_literals;
 
 constexpr size_t executablePathLimit = 4096;
 constexpr size_t alertLimit = 64;
-constexpr int ruleLimit = 1000;
 constexpr size_t ruleNameLimit = 512;
 constexpr size_t ruleRequestLimit = 64;
 constexpr std::string_view confirmedRuleState = "Enabled | Confirmed in inventory";
@@ -444,8 +442,10 @@ bool matchesRequestedRule(const protocol::Rule& reported, const protocol::Rule& 
 
 } // namespace
 
-UiService::UiService(RuleRequests& ruleRequests, bool verifiedVersion, bool waitForStartupVersion)
+UiService::UiService(RuleRequests& ruleRequests, bool verifiedVersion, bool waitForStartupVersion,
+                     DaemonVersion version)
     : ruleRequests_(ruleRequests), waitForStartupVersion_(waitForStartupVersion),
+      version_(version),
       compatible_(verifiedVersion ? std::optional<bool>(true) : std::nullopt)
 {
 }
@@ -466,7 +466,7 @@ grpc::Status UiService::Subscribe(grpc::ServerContext* context, const protocol::
     }
     std::lock_guard lock(mutex_);
     if (compatible_ == false) {
-        return {StatusCode::FAILED_PRECONDITION, "Expected OpenSnitch 1.8.0"};
+        return {StatusCode::FAILED_PRECONDITION, "Unexpected OpenSnitch version"};
     }
     if (stopping_ || subscribed_ || context->IsCancelled()) {
         return {StatusCode::FAILED_PRECONDITION, "Subscription already opened or closed"};
@@ -518,7 +518,7 @@ grpc::Status UiService::Ping(grpc::ServerContext*, const protocol::PingRequest* 
     uint64_t activityGeneration;
     {
         std::lock_guard lock(mutex_);
-        compatible = compatible_.value_or(true) && stats.daemon_version() == supportedDaemon;
+        compatible = compatible_.value_or(true) && stats.daemon_version() == wireVersion(version_);
         compatible_ = compatible;
         if (!compatible) {
             settings_.reset();
@@ -537,7 +537,7 @@ grpc::Status UiService::Ping(grpc::ServerContext*, const protocol::PingRequest* 
     }
     changed_.notify_all();
     if (!compatible) {
-        return {StatusCode::FAILED_PRECONDITION, "Expected OpenSnitch 1.8.0"};
+        return {StatusCode::FAILED_PRECONDITION, "Unexpected OpenSnitch version"};
     }
 
     auto activity = std::make_shared<std::vector<ActivityRow>>();
@@ -590,6 +590,19 @@ grpc::Status UiService::Notifications(
     grpc::ServerContext*,
     grpc::ServerReaderWriter<protocol::Notification, protocol::NotificationReply>* stream)
 {
+    return watchNotifications([&] {
+        protocol::NotificationReply greeting;
+        return stream->Read(&greeting) && greeting.id() == 0 && greeting.code() == protocol::OK &&
+               greeting.data().empty();
+    }, [&] {
+        protocol::NotificationReply unexpected;
+        return stream->Read(&unexpected);
+    });
+}
+
+grpc::Status UiService::watchNotifications(const std::function<bool()>& readGreeting,
+                                           const std::function<bool()>& readNext)
+{
     {
         std::lock_guard lock(mutex_);
         if (!subscribed_ || streamStarted_ || stopping_) {
@@ -598,9 +611,7 @@ grpc::Status UiService::Notifications(
         streamStarted_ = true;
     }
 
-    protocol::NotificationReply hello;
-    if (!stream->Read(&hello) || hello.id() != 0 || hello.code() != protocol::OK ||
-        !hello.data().empty()) {
+    if (!readGreeting()) {
         std::lock_guard lock(mutex_);
         settings_.reset();
         systemFirewall_.reset();
@@ -614,8 +625,7 @@ grpc::Status UiService::Notifications(
         confirmReportedRequests();
     }
     changed_.notify_all();
-    protocol::NotificationReply unexpected;
-    const bool received = stream->Read(&unexpected);
+    const bool received = readNext();
     {
         std::lock_guard lock(mutex_);
         streamReady_ = false;

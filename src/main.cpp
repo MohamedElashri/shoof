@@ -1,6 +1,7 @@
 #include "activity_history.h"
 #include "dashboard.h"
 #include "local_socket.h"
+#include "legacy_ui_service.h"
 #include "ui_service.h"
 
 #include <QApplication>
@@ -156,7 +157,9 @@ void reportInstallerStatus(FileDescriptor& status, char byte)
 class DaemonSession {
 public:
     DaemonSession(DaemonPeer peer, UiService::RuleRequests& ruleRequests)
-        : service(ruleRequests, peer.versionVerified, true), peerPid_(peer.pid),
+        : service(ruleRequests, peer.verifiedVersion.has_value(), true,
+                  peer.verifiedVersion.value_or(DaemonVersion::Upstream18)),
+          version_(peer.verifiedVersion.value_or(DaemonVersion::Upstream18)), peerPid_(peer.pid),
           monitor_(fcntl(peer.socket.get(), F_DUPFD_CLOEXEC, 0))
     {
         if (!monitor_) {
@@ -169,7 +172,12 @@ public:
         builder.SetMaxReceiveMessageSize(4 * 1024 * 1024);
         builder.SetSyncServerOption(grpc::ServerBuilder::SyncServerOption::MIN_POLLERS, 2);
         builder.SetSyncServerOption(grpc::ServerBuilder::SyncServerOption::MAX_POLLERS, 4);
-        builder.RegisterService(&service);
+        if (version_ == DaemonVersion::Ubuntu15) {
+            legacy_.emplace(service);
+            builder.RegisterService(&*legacy_);
+        } else {
+            builder.RegisterService(&service);
+        }
         server_ = builder.BuildAndStart();
         if (!server_) {
             throw std::runtime_error("Could not start the RPC server");
@@ -193,16 +201,20 @@ public:
 
     void checkStartupVersion()
     {
-        if (daemonVersionIsVerified(peerPid_)) {
+        if (verifiedDaemonVersion(peerPid_) == version_) {
             service.acceptVerifiedVersion();
         }
     }
 
+    DaemonVersion version() const { return version_; }
+
     UiService service;
 
 private:
+    DaemonVersion version_;
     pid_t peerPid_;
     FileDescriptor monitor_;
+    std::optional<LegacyUiService> legacy_;
     std::unique_ptr<grpc::Server> server_;
 };
 
@@ -276,6 +288,8 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
     ActivityHistory history(QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation));
     UiService::RuleRequests ruleRequests;
     std::unique_ptr<DaemonSession> session;
+    std::optional<DaemonPeer> pendingPeer;
+    std::chrono::steady_clock::time_point verificationDeadline;
     Dashboard dashboard([&] {
         prompt.showNormal();
         prompt.raise();
@@ -376,21 +390,39 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
     QObject::connect(duration, &QComboBox::currentIndexChanged, &prompt, updateScope);
     QObject::connect(allow, &QPushButton::clicked, &prompt, [&] { decide(Decision::Allow); });
     QObject::connect(deny, &QPushButton::clicked, &prompt, [&] { decide(Decision::Deny); });
+    const auto startSession = [&](DaemonPeer peer) {
+        session.reset();
+        try {
+            session = std::make_unique<DaemonSession>(std::move(peer), ruleRequests);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "shoof: %s\n", error.what());
+            app.exit(EXIT_FAILURE);
+        }
+    };
     QObject::connect(&accepts, &QSocketNotifier::activated, &dashboard, [&] {
         auto peer = listener.acceptDaemon();
-        if (peer.socket && (!session || session->disconnected())) {
-            session.reset();
-            try {
-                session = std::make_unique<DaemonSession>(std::move(peer), ruleRequests);
-            } catch (const std::exception& error) {
-                std::fprintf(stderr, "shoof: %s\n", error.what());
-                app.exit(EXIT_FAILURE);
-            }
+        if (!peer.socket || pendingPeer || (session && !session->disconnected())) {
+            return;
+        }
+        if (!peer.verifiedVersion && managedDaemonVerificationConfigured()) {
+            // Select the wire schema only after the root-owned start hook identifies this process.
+            pendingPeer = std::move(peer);
+            verificationDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        } else {
+            startSession(std::move(peer));
         }
     });
     QObject::connect(&updates, &QTimer::timeout, &dashboard, [&] {
         if (session && session->disconnected()) {
             session.reset();
+        }
+        if (pendingPeer) {
+            const auto version = verifiedDaemonVersion(pendingPeer->pid);
+            if (version || std::chrono::steady_clock::now() >= verificationDeadline) {
+                pendingPeer->verifiedVersion = version;
+                startSession(std::move(*pendingPeer));
+                pendingPeer.reset();
+            }
         }
 
         auto state = session ? session->service.state() : UiService::State {};
@@ -410,18 +442,18 @@ int showWindows(QApplication& app, LocalSocket& listener, FileDescriptor& instal
         }
         QString status;
         if (state.ready) {
-            status = state.firewallRunning ? "OpenSnitch 1.8.0 connected | Firewall active at connection"
-                                           : "OpenSnitch 1.8.0 connected | Firewall inactive at connection";
+            status = QString("OpenSnitch %1 connected | Firewall %2 at connection")
+                         .arg(displayVersion(session->version()), state.firewallRunning ? "active" : "inactive");
             if (state.rulesTruncated) {
                 status += " | Rule list limited to 1000";
             }
         } else if (state.incompatible) {
-            status = "This build requires OpenSnitch 1.8.0";
-        } else if (state.waitingForVersion) {
+            status = "This OpenSnitch version did not match the selected protocol";
+        } else if (pendingPeer || state.waitingForVersion) {
             status = "Waiting to verify the OpenSnitch version | OpenSnitch handles connection decisions";
         } else {
             status = state.subscribed ? "Waiting for OpenSnitch daemon status"
-                                      : "Waiting for OpenSnitch 1.8.0";
+                                      : "Waiting for OpenSnitch";
         }
         if (history.failed()) {
             status += " | Saved activity error";

@@ -1,11 +1,13 @@
 #pragma once
 
+#include "daemon_version.h"
 #include "dashboard_data.h"
 #include "ui.grpc.pb.h"
 
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -36,7 +38,8 @@ public:
     using RuleRequests = std::vector<RuleRequest>;
 
     explicit UiService(RuleRequests& ruleRequests, bool verifiedVersion = false,
-                       bool waitForStartupVersion = false);
+                       bool waitForStartupVersion = false,
+                       DaemonVersion version = DaemonVersion::Upstream18);
 
     struct State {
         bool subscribed = false;
@@ -62,6 +65,9 @@ public:
     void stop();
 
 private:
+    friend class LegacyUiService;
+    static constexpr int ruleLimit = 1000;
+
     grpc::Status Subscribe(grpc::ServerContext*, const protocol::ClientConfig*,
                            protocol::ClientConfig*) override;
     grpc::Status Ping(grpc::ServerContext*, const protocol::PingRequest*,
@@ -72,6 +78,8 @@ private:
     grpc::Status AskRule(grpc::ServerContext*, const protocol::Connection*, protocol::Rule*) override;
     grpc::Status PostAlert(grpc::ServerContext*, const protocol::Alert*, protocol::MsgResponse*) override;
 
+    grpc::Status watchNotifications(const std::function<bool()>& readGreeting,
+                                    const std::function<bool()>& readNext);
     bool ready() const;
     void confirmReportedRequests();
 
@@ -85,6 +93,7 @@ private:
     std::condition_variable changed_;
     RuleRequests& ruleRequests_;
     const bool waitForStartupVersion_;
+    const DaemonVersion version_;
     std::vector<std::uint64_t> reportedRequestIds_;
     bool subscribed_ = false;
     bool firewallRunning_ = false;

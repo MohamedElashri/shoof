@@ -3,7 +3,7 @@ project(shoof LANGUAGES CXX)
 
 option(SHOOF_NOBLE_DEB "Build an Ubuntu 24.04 amd64 DEB" OFF)
 option(SHOOF_FEDORA_RPM "Build a Fedora 44 x86_64 RPM" OFF)
-set(SHOOF_PACKAGE_VERSION "0.1.0" CACHE STRING "Version for native packages")
+set(SHOOF_PACKAGE_VERSION "0.1.1" CACHE STRING "Version for native packages")
 if(SHOOF_NOBLE_DEB AND SHOOF_FEDORA_RPM)
     message(FATAL_ERROR "Select one package format per build")
 endif()
@@ -51,7 +51,30 @@ add_library(opensnitch_protocol STATIC "${generated}/ui.pb.cc" "${generated}/ui.
 target_include_directories(opensnitch_protocol PUBLIC "${generated}")
 target_link_libraries(opensnitch_protocol PUBLIC protobuf::libprotobuf gRPC::grpc++)
 
-add_library(shoof_service STATIC src/ui_service.cpp)
+set(noble_schema "${CMAKE_CURRENT_SOURCE_DIR}/third_party/opensnitch/noble/ui.proto")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${noble_schema}")
+file(SHA256 "${noble_schema}" noble_schema_hash)
+if(NOT noble_schema_hash STREQUAL "96568758240fed5a9c984c71789ad17bc934324149dd4d6a397b41c7b406dc7d")
+    message(FATAL_ERROR "Expected the unchanged Ubuntu OpenSnitch 1.5.8.1 proto/ui.proto")
+endif()
+# Both stock schemas use the same Protobuf package, but their Rule messages differ.
+file(READ "${noble_schema}" noble_proto)
+string(REPLACE "package protocol;" "package shoof_legacy;" noble_proto "${noble_proto}")
+file(CONFIGURE OUTPUT "${generated}/legacy_ui.proto" CONTENT "${noble_proto}" @ONLY)
+set(legacy_rpc_paths "${CMAKE_CURRENT_SOURCE_DIR}/cmake/LegacyRpcPaths.cmake")
+add_custom_command(
+    OUTPUT "${generated}/legacy_ui.pb.cc" "${generated}/legacy_ui.pb.h"
+           "${generated}/legacy_ui.grpc.pb.cc" "${generated}/legacy_ui.grpc.pb.h"
+    COMMAND protobuf::protoc "--proto_path=${generated}"
+            "--cpp_out=${generated}" "--grpc_out=${generated}"
+            "--plugin=protoc-gen-grpc=$<TARGET_FILE:gRPC::grpc_cpp_plugin>" "${generated}/legacy_ui.proto"
+    COMMAND "${CMAKE_COMMAND}" "-DGENERATED=${generated}" -P "${legacy_rpc_paths}"
+    DEPENDS "${generated}/legacy_ui.proto" "${legacy_rpc_paths}" protobuf::protoc gRPC::grpc_cpp_plugin
+    VERBATIM
+)
+target_sources(opensnitch_protocol PRIVATE "${generated}/legacy_ui.pb.cc" "${generated}/legacy_ui.grpc.pb.cc")
+
+add_library(shoof_service STATIC src/ui_service.cpp src/legacy_ui_service.cpp)
 target_include_directories(shoof_service PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_features(shoof_service PUBLIC cxx_std_20)
 target_compile_options(shoof_service PRIVATE -Wall -Wextra -Wpedantic)

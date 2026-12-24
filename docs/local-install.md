@@ -1,12 +1,12 @@
 # Install shoof
 
-Download the package for your system and `SHA256SUMS` from [GitHub Releases](https://github.com/MohamedElashri/shoof/releases). Verify a downloaded file with `sha256sum FILE` and compare it with its entry in `SHA256SUMS`. Shoof supports stock OpenSnitch 1.8.0.
+Download the package for your system and `SHA256SUMS` from [GitHub Releases](https://github.com/MohamedElashri/shoof/releases). Verify a downloaded file with `sha256sum FILE` and compare it with its entry in `SHA256SUMS`.
 
 ## Automatic setup
 
-Start the upstream OpenSnitch 1.8.0-1 daemon at its default local endpoint. The upstream release provides a DEB and an RPM. [OpenSnitch 1.8.0 download](https://github.com/evilsocket/opensnitch/releases/tag/v1.8.0)
+Start OpenSnitch at its default local endpoint. Both installers support the upstream 1.7.2-1 and 1.8.0-1 daemon packages. The DEB installer also supports Ubuntu 24.04's OpenSnitch `1.5.8.1-1ubuntu0.24.04.3`. [Upstream 1.7.2](https://github.com/evilsocket/opensnitch/releases/tag/v1.7.2) · [Upstream 1.8.0](https://github.com/evilsocket/opensnitch/releases/tag/v1.8.0) · [Ubuntu package](https://launchpad.net/ubuntu/+source/opensnitch/1.5.8.1-1ubuntu0.24.04.3)
 
-Download the shoof package and matching installer into the same folder. Run the command from your desktop user's terminal.
+Download the shoof package and matching installer into the same folder. For first-time setup, quit shoof if it is already open. Run the command from your desktop user's terminal.
 
 | System | Package | Command |
 | --- | --- | --- |
@@ -17,12 +17,14 @@ With one administrator approval, setup installs shoof, connects the running daem
 
 To upgrade, run the installer matching the newer package, then quit and reopen shoof. Before uninstalling, run the installer with `--restore` to return to the previous frontend and remove the hook.
 
+On Ubuntu's 1.5.8.1 build, a denied TCP connection can prompt again on a retry after Deny Once. That build provides connection activity and rules. Alerts and the structured system firewall view require a newer daemon.
+
 ## Manual setup
 
-With shoof running, record OpenSnitch's current `Server.Address`. Set it to `unix:///run/user/<uid>/shoof/osui.sock` in the daemon's configuration, using your desktop UID. Use the actual runtime path if it differs. This setup uses simple local authentication. Keep the existing GUI available while verifying the switch. Restore the original address to return to it. [OpenSnitch configuration](https://github.com/evilsocket/opensnitch/wiki/Configurations)
+For stock OpenSnitch 1.8.0, record the current `Server.Address`. With shoof running, set it to `unix:///run/user/<uid>/shoof/osui.sock` in the daemon's configuration, using your desktop UID. Use the actual runtime path if it differs. This setup uses simple local authentication. Keep the existing GUI available while verifying the switch. Restore the original address to return to it. [OpenSnitch configuration](https://github.com/evilsocket/opensnitch/wiki/Configurations)
 
 ## Rule drafts and blocklists
 
-Use **Rules > Draft rule** to export a disabled rule. Save drafts in a dedicated directory. Switch to the stock OpenSnitch GUI, choose **Import rules** for your local node, and select that directory. Review the action and all conditions before enabling the imported rule. [Stock rule editor](https://github.com/evilsocket/opensnitch/wiki/Rules-editor)
+Use **Rules > Draft rule** to export a disabled rule. Save drafts in a dedicated directory. In the stock OpenSnitch 1.7.2 or 1.8.0 GUI, choose **Import rules** for your local node and select that directory. Review the action and all conditions before enabling the imported rule. [Stock rule editor](https://github.com/evilsocket/opensnitch/wiki/Rules-editor)
 
 Use **List sources > Prepare list** to validate and copy normalized domains, IP addresses, or CIDR networks. Review the output before handing it to the administrator who manages the stock daemon's list directories. Use case-insensitive matching for the lowercase domain entries. [OpenSnitch blocklists](https://github.com/evilsocket/opensnitch/wiki/block-lists)

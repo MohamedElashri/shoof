@@ -13,10 +13,27 @@ import uuid
 
 IDENTITY = Path("/run/shoof-daemon-identity")
 DAEMON = "/usr/bin/opensnitchd"
-# Stock upstream releases for amd64 Debian and x86_64 Fedora.
+STOCK_ARGV = b"/usr/bin/opensnitchd\0"
+STOCK_RULES_ARGV = STOCK_ARGV + b"-rules-path\0/etc/opensnitchd/rules\0"
+# Stock upstream releases and the Ubuntu 24.04 amd64 archive package.
 STOCK_EXECUTABLES = {
-    16493848: "a32e0301f2db6d864b4bdd70707c090caf3a0a36b2b80096106629a3aac775ba",
-    18467008: "8669e280de9135a921a7ffe48ec4b47ec15d2d1a947046cd4de9b23f8efaf6e3",
+    16493848: ("1.8.0", "a32e0301f2db6d864b4bdd70707c090caf3a0a36b2b80096106629a3aac775ba", STOCK_ARGV),
+    18467008: ("1.8.0", "8669e280de9135a921a7ffe48ec4b47ec15d2d1a947046cd4de9b23f8efaf6e3", STOCK_ARGV),
+    15751960: (
+        "1.7.2",
+        "0895ae2402c689e4d53b834f58e8e74f8ca5fa644693e265a0183ffb8dc69e75",
+        STOCK_RULES_ARGV,
+    ),
+    17644840: (
+        "1.7.2",
+        "551ad438ed3471b5030eb53c8c3dc9c023b2092497386207edc70c63b4c73082",
+        STOCK_RULES_ARGV,
+    ),
+    10647968: (
+        "1.5.8",
+        "7f1e4c067fb5443959fe807ec8fb3045a643a1e92a7a688a6760f4c05ad73dd9",
+        STOCK_RULES_ARGV,
+    ),
 }
 
 
@@ -39,34 +56,39 @@ def verify_process(proc):
 
     with executable.open("rb") as binary:
         info = os.fstat(binary.fileno())
-        digest = STOCK_EXECUTABLES.get(info.st_size)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022 or not digest
-                or hashlib.file_digest(binary, "sha256").hexdigest() != digest):
-            raise ValueError("The running OpenSnitch executable does not match a stock 1.8.0 package.")
+        stock = STOCK_EXECUTABLES.get(info.st_size)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022 or stock is None:
+            raise ValueError("The running OpenSnitch executable does not match a supported stock package.")
+        version, digest, argv = stock
+        if hashlib.file_digest(binary, "sha256").hexdigest() != digest:
+            raise ValueError("The running OpenSnitch executable does not match a supported stock package.")
+    if (proc / "cmdline").read_bytes() != argv:
+        raise ValueError("The running OpenSnitch executable does not have stock service arguments.")
     current = executable.stat()
     if ((current.st_dev, current.st_ino, current.st_ctime_ns) != (info.st_dev, info.st_ino, info.st_ctime_ns)
             or start_ticks(proc) != started or proc.stat().st_uid != 0):
         raise ValueError("The OpenSnitch process changed while verifying its executable.")
-    return started
+    return version, started
 
 
-def publish(uid, pid, started):
+def publish(uid, pid, version, started):
     directory = IDENTITY.parent.lstat()
     if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != 0 or directory.st_mode & 0o022:
         raise ValueError("Could not trust the OpenSnitch identity directory.")
     boot = uuid.UUID(Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip())
-    prefix = f"1.8.0 {uid} ".encode("ascii")
-    content = prefix + f"{pid} {started} {boot}\n".encode("ascii")
+    content = f"{version} {uid} {pid} {started} {boot}\n".encode("ascii")
     try:
         fd = os.open(IDENTITY, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
     except FileNotFoundError:
         pass
     else:
+        owner_prefixes = tuple(f"{current_version} {uid} ".encode("ascii")
+                               for current_version, _, _ in STOCK_EXECUTABLES.values())
         with os.fdopen(fd, "rb") as file:
             info = os.fstat(file.fileno())
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
                     or stat.S_IMODE(info.st_mode) != 0o644 or info.st_size > 128
-                    or not file.read(129).startswith(prefix)):
+                    or not file.read(129).startswith(owner_prefixes)):
                 raise ValueError("The existing OpenSnitch identity file needs review.")
 
     with tempfile.NamedTemporaryFile(dir=IDENTITY.parent, delete=False) as file:
@@ -87,7 +109,8 @@ def main():
     pid, uid = (int(value) for value in sys.argv[1:])
     if not (1 < pid <= 2147483647 and 0 < uid < 4294967295):
         raise ValueError("Invalid daemon PID or desktop UID.")
-    publish(uid, pid, verify_process(Path("/proc") / str(pid)))
+    version, started = verify_process(Path("/proc") / str(pid))
+    publish(uid, pid, version, started)
 
 
 if __name__ == "__main__":

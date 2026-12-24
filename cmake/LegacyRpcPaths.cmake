@@ -1,0 +1,10 @@
+# Protobuf names must stay distinct within Shoof. The daemon still calls the stock RPC paths.
+foreach(extension cc h)
+    set(file "${GENERATED}/legacy_ui.grpc.pb.${extension}")
+    file(READ "${file}" original)
+    string(REPLACE "shoof_legacy.UI" "protocol.UI" rewritten "${original}")
+    if(original STREQUAL rewritten)
+        message(FATAL_ERROR "Could not restore the stock legacy OpenSnitch RPC paths")
+    endif()
+    file(WRITE "${file}" "${rewritten}")
+endforeach()

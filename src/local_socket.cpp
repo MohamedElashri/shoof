@@ -1,5 +1,4 @@
 #include "local_socket.h"
-#include "daemon_version.h"
 
 #include <array>
 #include <cerrno>
@@ -24,6 +23,8 @@ namespace {
 
 constexpr char socketName[] = "osui.sock";
 constexpr char daemonIdentityName[] = "shoof-daemon-identity";
+constexpr char daemonVerificationPath[] =
+    "/etc/systemd/system/opensnitch.service.d/90-shoof-verify-daemon.conf";
 
 std::string readProcFile(const std::string& path)
 {
@@ -57,33 +58,47 @@ std::string processStartTime(pid_t pid)
         ? std::to_string(ticks) : std::string();
 }
 
-bool matchesInstalledDaemon(pid_t pid)
+std::string readTrustedProof(const FileDescriptor& proof)
 {
-    FileDescriptor directory(open("/run", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     struct stat status {};
-    if (!directory || fstat(directory.get(), &status) != 0 || status.st_uid != 0 || (status.st_mode & 0022)) {
-        return false;
-    }
-    FileDescriptor proof(openat(directory.get(), daemonIdentityName,
-                                O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
     std::array<char, 129> buffer {};
     if (!proof || fstat(proof.get(), &status) != 0 || !S_ISREG(status.st_mode) || status.st_uid != 0 ||
         (status.st_mode & 0022) || status.st_nlink != 1 || status.st_size <= 0 ||
         status.st_size >= static_cast<off_t>(buffer.size())) {
-        return false;
+        return {};
     }
     const auto size = read(proof.get(), buffer.data(), buffer.size());
     if (size != status.st_size) {
-        return false;
+        return {};
+    }
+    return std::string(buffer.data(), size);
+}
+
+std::optional<DaemonVersion> installedDaemonVersion(pid_t pid)
+{
+    FileDescriptor directory(open("/run", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    struct stat status {};
+    if (!directory || fstat(directory.get(), &status) != 0 || status.st_uid != 0 || (status.st_mode & 0022)) {
+        return std::nullopt;
+    }
+    const auto proof = readTrustedProof(FileDescriptor(openat(directory.get(), daemonIdentityName,
+                                                             O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)));
+    if (proof.empty()) {
+        return std::nullopt;
     }
     const auto start = processStartTime(pid);
     const auto bootId = readProcFile("/proc/sys/kernel/random/boot_id");
     if (start.empty() || bootId.size() != 37 || bootId.back() != '\n') {
-        return false;
+        return std::nullopt;
     }
-    const auto expected = std::string(supportedDaemon) + " " + std::to_string(geteuid()) + " " +
+    const auto suffix = " " + std::to_string(geteuid()) + " " +
         std::to_string(pid) + " " + start + " " + bootId;
-    return std::string_view(buffer.data(), size) == expected;
+    for (const auto version : {DaemonVersion::Upstream18, DaemonVersion::Upstream17, DaemonVersion::Ubuntu15}) {
+        if (proof == wireVersion(version) + suffix) {
+            return version;
+        }
+    }
+    return std::nullopt;
 }
 
 [[noreturn]] void fail(const char* operation)
@@ -218,9 +233,17 @@ void LocalSocket::removeOwnedSocket() const
 
 int LocalSocket::fd() const { return listener_.get(); }
 
-bool daemonVersionIsVerified(pid_t pid)
+std::optional<DaemonVersion> verifiedDaemonVersion(pid_t pid)
 {
-    return pid > 0 && matchesInstalledDaemon(pid);
+    return pid > 0 ? installedDaemonVersion(pid) : std::nullopt;
+}
+
+bool managedDaemonVerificationConfigured()
+{
+    const auto config = readTrustedProof(FileDescriptor(open(daemonVerificationPath,
+                                                             O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)));
+    return config == "[Service]\nExecStartPost=-/usr/libexec/shoof-verify-daemon ${MAINPID} " +
+                         std::to_string(geteuid()) + "\n";
 }
 
 DaemonPeer LocalSocket::acceptDaemon() const
@@ -236,5 +259,5 @@ DaemonPeer LocalSocket::acceptDaemon() const
         size != sizeof(credentials) || credentials.uid != 0 || credentials.pid <= 0) {
         return {FileDescriptor()};
     }
-    return {std::move(peer), credentials.pid, daemonVersionIsVerified(credentials.pid)};
+    return {std::move(peer), credentials.pid, verifiedDaemonVersion(credentials.pid)};
 }

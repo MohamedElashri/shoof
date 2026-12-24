@@ -15,14 +15,29 @@ import subprocess
 import sys
 import tempfile
 
-PACKAGE_VERSION = "0.1.0"
+PACKAGE_VERSION = "0.1.1"
 PACKAGE_FORMAT = "deb"
 PACKAGE_NAME = (f"shoof_{PACKAGE_VERSION}_amd64.deb" if PACKAGE_FORMAT == "deb"
                 else f"shoof-{PACKAGE_VERSION}-1.fc44.x86_64.rpm")
 PACKAGE_SHA256 = ""
-STOCK_VERSION = "1.8.0-1"
 STOCK_ADDRESS = "unix:///tmp/osui.sock"
-STOCK_DEB_UNIT_SHA256 = "5cd79282801184b6ca478249d421dc23536f6c87fcd4f5ea0fc5546bf03e17b0"
+STOCK_ARGV = b"/usr/bin/opensnitchd\0"
+STOCK_RULES_ARGV = STOCK_ARGV + b"-rules-path\0/etc/opensnitchd/rules\0"
+STOCK_DEB_PACKAGES = {
+    "installed 1.8.0-1": (
+        STOCK_ARGV,
+        "5cd79282801184b6ca478249d421dc23536f6c87fcd4f5ea0fc5546bf03e17b0",
+    ),
+    "installed 1.7.2-1": (
+        STOCK_RULES_ARGV,
+        "3b48476d419386c91c39cb0b80ba67c1a55a16f11adf7efa42fcfdf92d6e3c7d",
+    ),
+    "installed 1.5.8.1-1ubuntu0.24.04.3": (
+        STOCK_RULES_ARGV,
+        "aae4b83c16109c71cd406155a9237d61886229475e6b5f670783711f411d35de",
+    ),
+}
+STOCK_WIRE_VERSIONS = ("1.5.8", "1.7.2", "1.8.0")
 CONFIG = Path("/etc/opensnitchd/default-config.json")
 LAUNCHER = Path("/usr/bin/shoof")
 STATE_DIR = Path("/var/lib/shoof")
@@ -209,16 +224,22 @@ def install_package(package):
 
 def stock_daemon(uid):
     if PACKAGE_FORMAT == "rpm":
-        verify_stock_package()
-    elif query("/usr/bin/dpkg-query", "-W", "-f=${db:Status-Status} ${Version}", "opensnitch") != (
-            f"installed {STOCK_VERSION}"):
-        raise InstallError(f"Automatic setup requires stock OpenSnitch {STOCK_VERSION}.")
+        expected_argv = verify_stock_package()
+        stock_fragments = (str(STOCK_RPM_UNIT),)
+    else:
+        status = query("/usr/bin/dpkg-query", "-W", "-f=${db:Status-Status} ${Version}", "opensnitch")
+        stock = STOCK_DEB_PACKAGES.get(status)
+        if stock is None:
+            raise InstallError("Automatic setup requires the upstream OpenSnitch 1.8.0 or 1.7.2 DEB, "
+                               "or Ubuntu 24.04 OpenSnitch 1.5.8.1-1ubuntu0.24.04.3.")
+        expected_argv, unit_digest = stock
+        stock_fragments = ("/usr/lib/systemd/system/opensnitch.service", "/lib/systemd/system/opensnitch.service")
     pid = query("/usr/bin/systemctl", "show", "-p", "MainPID", "--value", "opensnitch.service")
     if not pid.isdecimal() or int(pid) < 2:
         raise InstallError("Start the stock OpenSnitch service before installing shoof.")
     proc = Path("/proc") / pid
     if (proc.stat().st_uid != 0 or os.readlink(proc / "exe") != "/usr/bin/opensnitchd"
-            or (proc / "cmdline").read_bytes() != b"/usr/bin/opensnitchd\0"):
+            or (proc / "cmdline").read_bytes() != expected_argv):
         raise InstallError("OpenSnitch has custom service arguments or is running under an unexpected account.")
     fragment = query("/usr/bin/systemctl", "show", "-p", "FragmentPath", "--value", "opensnitch.service")
     drop_ins = query("/usr/bin/systemctl", "show", "-p", "DropInPaths", "--value", "opensnitch.service").split()
@@ -226,13 +247,12 @@ def stock_daemon(uid):
         drop_ins = [path for path in drop_ins if not is_verified_vendor_dropin(path)]
     approved_drop_in = (drop_ins == [str(START_VERIFICATION)]
                         and optional_file(START_VERIFICATION) == start_verifier(uid))
-    if fragment not in ("/usr/lib/systemd/system/opensnitch.service",
-                        "/lib/systemd/system/opensnitch.service") or (drop_ins and not approved_drop_in):
+    if fragment not in stock_fragments or (drop_ins and not approved_drop_in):
         raise InstallError("OpenSnitch has a custom system service.")
     if PACKAGE_FORMAT == "deb":
         unit, _ = read_regular(Path(fragment))
-        if hashlib.sha256(unit).hexdigest() != STOCK_DEB_UNIT_SHA256:
-            raise InstallError("OpenSnitch's systemd unit does not match the upstream DEB.")
+        if hashlib.sha256(unit).hexdigest() != unit_digest:
+            raise InstallError("OpenSnitch's systemd unit does not match the stock DEB.")
     return pid
 
 
@@ -299,7 +319,8 @@ def clear_daemon_identity(uid):
         content, _ = read_regular(DAEMON_IDENTITY)
     except FileNotFoundError:
         return
-    if content.startswith(f"1.8.0 {uid} ".encode()):
+    owner_prefixes = tuple(f"{version} {uid} ".encode("ascii") for version in STOCK_WIRE_VERSIONS)
+    if content.startswith(owner_prefixes):
         DAEMON_IDENTITY.unlink()
         sync_directory(DAEMON_IDENTITY.parent)
 

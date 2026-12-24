@@ -1,0 +1,2 @@
+# Preserve and verify the upstream schema byte-for-byte.
+third_party/opensnitch/noble/ui.proto -text whitespace=-trailing-space
